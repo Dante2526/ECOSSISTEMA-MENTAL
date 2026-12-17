@@ -8,7 +8,7 @@ const COLORS = [
     { name: 'gray', hex: '#D1D5DB', shadow: 'rgba(209, 213, 219, 0.6)' },
 ];
 
-const MainOrb = memo(({ isListening, isProcessing, onVoiceClick, voiceMode }: { isListening: boolean, isProcessing: boolean, onVoiceClick: () => void, voiceMode?: 'online' | 'offline' }) => (
+const MainOrb = memo(({ isListening, isProcessing, onVoiceClick }: { isListening: boolean, isProcessing: boolean, onVoiceClick: () => void, voiceMode?: 'online' | 'offline' }) => (
     <div className="relative z-30 flex items-center justify-center">
         {/* Camada externa brilho extra de Voice Ativo */}
         {(isListening || isProcessing) && (
@@ -52,24 +52,17 @@ const MainOrb = memo(({ isListening, isProcessing, onVoiceClick, voiceMode }: { 
                             <path strokeLinecap="round" strokeLinejoin="round" d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z" />
                         </svg>
                     </div>
-                    <span className="text-cyan-300 font-bold tracking-widest text-xs md:text-sm animate-pulse shadow-black">OUVINDO{voiceMode ? ` • ${voiceMode.toUpperCase()}` : ''}</span>
+                    <span className="text-cyan-300 font-bold tracking-widest text-xs md:text-sm animate-pulse shadow-black">OUVINDO</span>
                 </div>
             )}
 
             {isProcessing && (
                 <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/60 backdrop-blur-[2px] z-10">
                     <div className="w-16 h-16 rounded-full border-4 border-purple-500 border-t-transparent animate-spin mb-2"></div>
-                    <span className="text-purple-300 font-bold tracking-widest text-xs md:text-sm animate-pulse">PROCESSANDO...{voiceMode ? ` ${voiceMode.toUpperCase()}` : ''}</span>
+                    <span className="text-purple-300 font-bold tracking-widest text-xs md:text-sm animate-pulse">PROCESSANDO...</span>
                 </div>
             )}
         </div>
-
-        {/* Indicador discreto de modo de voz (online/offline) */}
-        {voiceMode && !isListening && !isProcessing && (
-            <div className={`absolute -bottom-7 left-1/2 -translate-x-1/2 z-30 px-2.5 py-0.5 rounded-full border text-[10px] font-bold tracking-widest pointer-events-none ${voiceMode === 'online' ? 'bg-emerald-900/70 border-emerald-500/50 text-emerald-300' : 'bg-amber-900/70 border-amber-500/50 text-amber-300'}`}>
-                VOZ {voiceMode.toUpperCase()}
-            </div>
-        )}
 
         {/* Decorative Rings - Ficam atrás do Orbe  */}
         <div className={`absolute inset-[-10px] rounded-full border border-white/30 pointer-events-none transition-all duration-300 ${isListening ? 'border-cyan-400/60 animate-ping opacity-50 scale-125' : 'opacity-10'}`}></div>
