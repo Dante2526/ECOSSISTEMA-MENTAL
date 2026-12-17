@@ -13,9 +13,11 @@ export const OfflineSetupProgress: React.FC<OfflineSetupProgressProps> = React.m
     const [isVisible, setIsVisible] = useState(false);
 
     useEffect(() => {
-        // Só mostramos o componente se ele ainda não baixou da primeira vez
+        // Mostra só se demorar (visita já pronta verifica rápido e não pisca)
+        // ou se falhou — falha nunca fica escondida fingindo que está pronto.
         if (!progress.isFinished && progress.totalItems > 0 && !isVisible) {
-            setIsVisible(true);
+            const timer = setTimeout(() => setIsVisible(true), progress.failed ? 0 : 1500);
+            return () => clearTimeout(timer);
         }
 
         // Se ele terminar (isFinished), esperamos uns 3 segundos em verde pra sumir
@@ -25,18 +27,21 @@ export const OfflineSetupProgress: React.FC<OfflineSetupProgressProps> = React.m
             }, 4000); // 4 seg
             return () => clearTimeout(timer);
         }
-    }, [progress.isFinished, progress.totalItems, isVisible]);
+    }, [progress.isFinished, progress.failed, progress.totalItems, isVisible]);
 
 
     if (!isVisible) return null;
 
     const isComplete = progress.isFinished;
+    const isFailed = progress.failed;
 
     return (
         <div className={`fixed top-6 left-1/2 -translate-x-1/2 z-[9999] transition-all duration-700 ease-[cubic-bezier(0.34,1.56,0.64,1)] ${isVisible ? 'opacity-100 translate-y-0 scale-100' : 'opacity-0 -translate-y-12 scale-95 pointer-events-none'
             }`}>
             <div className={`backdrop-blur-xl border rounded-full px-5 py-3 shadow-2xl flex items-center gap-4 transition-colors duration-500 min-w-[320px] ${isComplete
                     ? 'bg-emerald-900/80 border-emerald-500/50 shadow-emerald-900/40'
+                    : isFailed
+                    ? 'bg-amber-900/80 border-amber-500/50 shadow-amber-950/50'
                     : 'bg-indigo-900/80 border-indigo-500/50 shadow-indigo-950/50'
                 }`}>
 
@@ -60,15 +65,23 @@ export const OfflineSetupProgress: React.FC<OfflineSetupProgressProps> = React.m
                         <span className={`text-[13px] font-semibold tracking-wide ${isComplete ? 'text-emerald-300' : 'text-indigo-200'}`}>
                             {progress.statusText}
                         </span>
-                        {!isComplete && (
+                        {!isComplete && !isFailed && (
                             <span className="text-[11px] font-bold text-indigo-300/80 tabular-nums">
                                 {progress.percentage}%
                             </span>
                         )}
+                        {isFailed && (
+                            <button
+                                onClick={progress.retry}
+                                className="text-[11px] font-bold text-amber-200 bg-amber-500/30 hover:bg-amber-500/50 border border-amber-400/50 rounded-full px-2.5 py-1 transition-colors"
+                            >
+                                TENTAR DE NOVO
+                            </button>
+                        )}
                     </div>
 
                     {/* Progress Bar Track */}
-                    {(!isComplete) && (
+                    {(!isComplete && !isFailed) && (
                         <div className="h-1.5 w-full bg-indigo-950/50 rounded-full overflow-hidden shrink-0">
                             {/* Progress Bar Fill */}
                             <div

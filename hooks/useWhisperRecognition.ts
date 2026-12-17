@@ -6,7 +6,7 @@ interface WhisperRecognitionOptions {
     onEnd?: () => void;
     onError?: (error: string) => void;
     onResult?: (transcript: string) => void;
-    shouldPreload?: boolean; // Lazy: só pré-carrega quando necessário
+    // Sem shouldPreload: o dono único do pré-carregamento é usePreloadProgress.
 }
 
 // --- Constantes de Performance ---
@@ -15,11 +15,14 @@ const MAX_RECORDING_MS = IS_MOBILE ? 12000 : 10000;
 const BASE_THRESHOLD = 0.028;     // Mais sensível para captar início de fala rápido
 const AUTO_STOP_MS = IS_MOBILE ? 1800 : 1400; // Resposta rápida pós-fala (1.4s a 1.8s de silêncio)
 const CALIBRATION_FRAMES = IS_MOBILE ? 6 : 4;
+// Sem fala nenhuma nesse tempo, encerra com feedback em vez de gravar até o teto.
+const NO_SPEECH_TIMEOUT_MS = 5000;
 const MOBILE_GAIN = 3.2;
 const DESKTOP_GAIN = 4.0;
 const BUFFER_SIZE = 2048;
-// Pre-roll de 4 frames (~0.5s a 16kHz) para nunca cortar a primeira sílaba ("TP", "P", "Um")
-const PRE_ROLL_SAMPLES = BUFFER_SIZE * 4;
+// Pre-roll de 10 frames (~1,3s a 16kHz): cobre toda a calibração, então
+// comando curto falado logo ao tocar ("TP01") não perde o começo.
+const PRE_ROLL_FRAMES = 10;
 // Pré-aloca buffer máximo: 15s * 16kHz = 240.000 samples (960KB estático)
 const MAX_SAMPLES = 15 * 16000;
 const COMPRESSOR_THRESHOLD = -18;
@@ -68,7 +71,7 @@ function resampleTo16k(audioBuffer: Float32Array, inputSampleRate: number): Floa
     return result;
 }
 
-export const useWhisperRecognition = ({ onStart, onEnd, onError, onResult, shouldPreload = true }: WhisperRecognitionOptions) => {
+export const useWhisperRecognition = ({ onStart, onEnd, onError, onResult }: WhisperRecognitionOptions) => {
     const [isListening, setIsListening] = useState(false);
     const [isProcessing, setIsProcessing] = useState(false);
     const [isLoadingModel, setIsLoadingModel] = useState(false);
@@ -98,6 +101,16 @@ export const useWhisperRecognition = ({ onStart, onEnd, onError, onResult, shoul
     const processingTimeoutRef = useRef<number | null>(null);
     const modelPreloadedRef = useRef(false);
     const workletLoadedRef = useRef(false);
+    // Trava síncrona de ocupação (starting/listening/processing): estado React
+    // chega tarde e duplo toque vazava microfone.
+    const busyRef = useRef(false);
+    // Geração da sessão: cancelar durante o start assíncrono invalida a sessão.
+    const sessionGenRef = useRef(0);
+    // Requisição de transcrição ativa; resposta com outro ID é tardia e cai.
+    const activeRequestIdRef = useRef<number | null>(null);
+    const scriptProcessorRef = useRef<ScriptProcessorNode | null>(null);
+    const silentDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
+    const recordingWatchdogRef = useRef<number | null>(null);
 
     useEffect(() => {
         callbacksRef.current = { onStart, onEnd, onError, onResult };
@@ -108,7 +121,20 @@ export const useWhisperRecognition = ({ onStart, onEnd, onError, onResult, shoul
         debugLog("⚡ [Whisper Hook] Conectando ao gerenciador compartilhado de worker...");
         
         const unsubscribe = whisperWorkerManager.subscribe((data: WhisperWorkerMessage) => {
-            const { type, text, error, status, progress } = data;
+            const { type, text, error, status, progress, requestId, reason } = data;
+            // Resposta de requisição velha (pós-timeout/cancelamento): descarta
+            // sem executar comando fantasma nem mexer no estado da sessão nova.
+            if ((type === 'RESULT' || type === 'ERROR' || type === 'STATUS')
+                && requestId !== undefined
+                && activeRequestIdRef.current !== null
+                && requestId !== activeRequestIdRef.current) {
+                return;
+            }
+            if ((type === 'RESULT' || type === 'ERROR')
+                && requestId !== undefined
+                && activeRequestIdRef.current === null) {
+                return; // já invalidada (timeout/cancelamento)
+            }
 
             if (type === 'STATUS') {
                 if (status === 'loading') {
@@ -134,13 +160,15 @@ export const useWhisperRecognition = ({ onStart, onEnd, onError, onResult, shoul
                 modelPreloadedRef.current = true;
                 console.log("✅ [Whisper Hook] Modelo pré-carregado com sucesso!");
             } else if (type === 'PRELOAD_ERROR') {
-                setIsLoadingModel(false);
+                if (!busyRef.current) setIsLoadingModel(false);
                 console.warn("⚠️ [Whisper Hook] Aviso ao pré-carregar modelo:", error);
             } else if (type === 'RESULT') {
                 if (processingTimeoutRef.current) {
                     clearTimeout(processingTimeoutRef.current);
                     processingTimeoutRef.current = null;
                 }
+                activeRequestIdRef.current = null;
+                busyRef.current = false;
                 setIsProcessing(false);
                 setIsLoadingModel(false);
                 debugLog("------------------------------------------");
@@ -148,6 +176,9 @@ export const useWhisperRecognition = ({ onStart, onEnd, onError, onResult, shoul
                 debugLog("------------------------------------------");
                 if (text && text.trim().length > 0) {
                     callbacksRef.current.onResult?.(text);
+                } else {
+                    // Não-entendi offline tem o mesmo feedback do online.
+                    callbacksRef.current.onError?.(reason === 'not-understood' ? 'not-understood' : 'no-speech');
                 }
                 callbacksRef.current.onEnd?.();
             } else if (type === 'ERROR') {
@@ -155,10 +186,12 @@ export const useWhisperRecognition = ({ onStart, onEnd, onError, onResult, shoul
                     clearTimeout(processingTimeoutRef.current);
                     processingTimeoutRef.current = null;
                 }
+                activeRequestIdRef.current = null;
+                busyRef.current = false;
                 setIsProcessing(false);
                 setIsLoadingModel(false);
                 console.warn("⚡ [Whisper Hook] Aviso no worker:", error);
-                callbacksRef.current.onError?.(error || 'worker-error');
+                callbacksRef.current.onError?.(error || 'model-error');
                 callbacksRef.current.onEnd?.();
             }
         });
@@ -169,13 +202,9 @@ export const useWhisperRecognition = ({ onStart, onEnd, onError, onResult, shoul
         };
     }, []);
 
-    // Pré-carregar modelo Whisper — APENAS se shouldPreload = true (offline)
-    useEffect(() => {
-        if (shouldPreload && !modelPreloadedRef.current) {
-            debugLog("⚡ [Whisper Hook] Solicitando pré-carregamento compartilhado do modelo...");
-            whisperWorkerManager.preload();
-        }
-    }, [shouldPreload]);
+    // Pré-carregamento NÃO é daqui: dono único é usePreloadProgress.
+    // Se o modelo ainda não carregou, a transcrição espera o mesmo
+    // carregamento serializado do worker — sem duplicar.
 
     const isListeningRef = useRef(false);
     const isStoppingRef = useRef(false);
@@ -199,6 +228,15 @@ export const useWhisperRecognition = ({ onStart, onEnd, onError, onResult, shoul
             try { workletNodeRef.current.disconnect(); } catch (_) {}
             workletNodeRef.current = null;
         }
+        if (scriptProcessorRef.current) {
+            scriptProcessorRef.current.onaudioprocess = null;
+            try { scriptProcessorRef.current.disconnect(); } catch (_) {}
+            scriptProcessorRef.current = null;
+        }
+        if (silentDestRef.current) {
+            try { silentDestRef.current.disconnect(); } catch (_) {}
+            silentDestRef.current = null;
+        }
         if (pipelineNodesRef.current) {
             const { source, hpFilter, lpFilter, gainNode, compressor } = pipelineNodesRef.current;
             try { source.disconnect(); } catch (_) {}
@@ -210,11 +248,27 @@ export const useWhisperRecognition = ({ onStart, onEnd, onError, onResult, shoul
         }
     }, []);
 
-    const stop = useCallback(async () => {
+    const clearWatchdog = useCallback(() => {
+        if (recordingWatchdogRef.current) {
+            clearInterval(recordingWatchdogRef.current);
+            recordingWatchdogRef.current = null;
+        }
+    }, []);
+
+    const stopTracks = useCallback(() => {
+        if (streamRef.current) {
+            streamRef.current.getTracks().forEach(track => track.stop());
+            streamRef.current = null;
+        }
+    }, []);
+
+    // Encerra a gravação e manda transcrever (fim natural, silêncio, teto, toque).
+    const finishRecording = useCallback(async () => {
         if (!isListeningRef.current || isStoppingRef.current) {
             return;
         }
-        
+        clearWatchdog();
+
         isStoppingRef.current = true;
         isListeningRef.current = false;
         setIsListening(false);
@@ -225,10 +279,7 @@ export const useWhisperRecognition = ({ onStart, onEnd, onError, onResult, shoul
         disconnectPipeline();
         
         // Parar tracks do microfone (libera hardware)
-        if (streamRef.current) {
-            streamRef.current.getTracks().forEach(track => track.stop());
-            streamRef.current = null;
-        }
+        stopTracks();
 
         // NÃO fechar o AudioContext — será reutilizado
         // Apenas suspender se quisermos economizar CPU
@@ -257,8 +308,13 @@ export const useWhisperRecognition = ({ onStart, onEnd, onError, onResult, shoul
             
             // Timeout de segurança
             if (processingTimeoutRef.current) clearTimeout(processingTimeoutRef.current);
+            setIsProcessing(true);
             processingTimeoutRef.current = window.setTimeout(() => {
                 console.error("⚡ [Whisper Hook] Timeout de processamento atingido.");
+                // Invalida a requisição: quando a resposta tardia chegar, cai
+                // no filtro de ID e não executa comando fantasma.
+                activeRequestIdRef.current = null;
+                busyRef.current = false;
                 setIsProcessing(false);
                 setIsLoadingModel(false);
                 callbacksRef.current.onError?.("timeout");
@@ -266,20 +322,65 @@ export const useWhisperRecognition = ({ onStart, onEnd, onError, onResult, shoul
             }, PROCESSING_TIMEOUT_MS);
 
             // Otimizado: Usar Transferable Objects para evitar cópia de dados na thread
-            whisperWorkerManager.processAudio(mergedArray, 'portuguese');
+            activeRequestIdRef.current = whisperWorkerManager.processAudio(mergedArray, 'portuguese');
         } else {
+            busyRef.current = false;
             if (!hasSpeechStartedRef.current) {
                 debugLog("⚡ [Whisper Hook] Nenhuma fala detectada durante a gravação.");
                 callbacksRef.current.onError?.('no-speech');
             } else {
                 debugLog("⚡ [Whisper Hook] Nenhum áudio capturado para processar.");
+                callbacksRef.current.onError?.('no-speech');
             }
             callbacksRef.current.onEnd?.();
         }
 
         // Reset offset do buffer (o buffer em si é reutilizado)
         audioBufferOffsetRef.current = 0;
-    }, [disconnectPipeline]);
+    }, [disconnectPipeline, clearWatchdog, stopTracks]);
+
+    /**
+     * Cancela de verdade: durante o start assíncrono invalida a sessão
+     * (a escuta não começa depois); ouvindo, descarta o áudio sem transcrever;
+     * processando, invalida a requisição (resposta tardia é descartada).
+     */
+    const cancel = useCallback(() => {
+        sessionGenRef.current++;
+        clearWatchdog();
+        if (processingTimeoutRef.current) {
+            clearTimeout(processingTimeoutRef.current);
+            processingTimeoutRef.current = null;
+        }
+        activeRequestIdRef.current = null;
+        const wasBusy = busyRef.current;
+        busyRef.current = false;
+        isStoppingRef.current = true;
+        isListeningRef.current = false;
+        setIsListening(false);
+        setIsProcessing(false);
+        disconnectPipeline();
+        stopTracks();
+        audioBufferOffsetRef.current = 0;
+        if (audioContextRef.current && audioContextRef.current.state === 'running') {
+            audioContextRef.current.suspend().catch(() => {});
+        }
+        if (wasBusy) {
+            callbacksRef.current.onError?.('cancelled');
+            callbacksRef.current.onEnd?.();
+        }
+    }, [clearWatchdog, disconnectPipeline, stopTracks]);
+
+    /**
+     * Toque do usuário: ouvindo = terminar e transcrever;
+     * ainda iniciando = cancelar (não começa depois do cancelamento).
+     */
+    const stop = useCallback(() => {
+        if (isListeningRef.current) {
+            void finishRecording();
+        } else if (busyRef.current) {
+            cancel();
+        }
+    }, [finishRecording, cancel]);
 
     /**
      * Processa dados de áudio recebidos do AudioWorklet ou ScriptProcessor.
@@ -291,7 +392,7 @@ export const useWhisperRecognition = ({ onStart, onEnd, onError, onResult, shoul
         
         if (Date.now() - startTimeRef.current > MAX_RECORDING_MS) {
             debugLog("⚡ [Whisper Hook] Timeout máximo atingido.");
-            stop();
+            void finishRecording();
             return;
         }
 
@@ -299,22 +400,34 @@ export const useWhisperRecognition = ({ onStart, onEnd, onError, onResult, shoul
         smoothedRmsRef.current = (smoothedRmsRef.current * 0.7) + (rms * 0.3);
         framesAnalyzedRef.current++;
 
-        // Ignorar os 2 primeiros frames de estabilização física do hardware
-        if (framesAnalyzedRef.current <= 2) {
-            return;
-        }
-
-        // Enquanto a fala ainda não disparou, mantém os últimos 4 frames (~0.5s) no buffer circular de Pre-Roll
+        // Pre-roll desde o primeiro frame: a calibração não pode comer o
+        // começo de comando curto falado logo ao tocar.
         if (!hasSpeechStartedRef.current) {
             preRollFramesRef.current.push(audioData.slice());
-            if (preRollFramesRef.current.length > 4) {
+            if (preRollFramesRef.current.length > PRE_ROLL_FRAMES) {
                 preRollFramesRef.current.shift();
             }
+        }
+
+        // Ignorar os 2 primeiros frames de estabilização física do hardware
+        // (mas eles já estão guardados no pre-roll acima).
+        if (framesAnalyzedRef.current <= 2) {
+            return;
         }
 
         if (framesAnalyzedRef.current < CALIBRATION_FRAMES + 2) {
             const cappedRms = Math.min(smoothedRmsRef.current, 0.025);
             noiseFloorRef.current = Math.max(noiseFloorRef.current, cappedRms);
+            // Fala forte durante a calibração já dispara: não espera a
+            // calibração acabar pra reconhecer que a pessoa falou.
+            const strongSpeech = smoothedRmsRef.current > Math.max(BASE_THRESHOLD * 1.8, noiseFloorRef.current * 3);
+            if (!strongSpeech) return;
+        }
+
+        // Sem fala nenhuma: feedback rápido, sem gravar até o teto de 12s.
+        if (!hasSpeechStartedRef.current && Date.now() - startTimeRef.current > NO_SPEECH_TIMEOUT_MS) {
+            debugLog("⚡ [Whisper Hook] Sem fala no tempo limite.");
+            void finishRecording();
             return;
         }
 
@@ -357,7 +470,7 @@ export const useWhisperRecognition = ({ onStart, onEnd, onError, onResult, shoul
 
             if (spaceLeft <= 0) {
                 debugLog("⚡ [Whisper Hook] Buffer cheio, parando gravação.");
-                stop();
+                void finishRecording();
                 return;
             }
             
@@ -366,7 +479,7 @@ export const useWhisperRecognition = ({ onStart, onEnd, onError, onResult, shoul
                 const silenceDuration = Date.now() - silenceStartTimeRef.current;
                 if (silenceDuration > AUTO_STOP_MS) {
                     debugLog(`⚡ [Whisper Hook] Silêncio detectado atingiu timeout.`);
-                    stop();
+                    void finishRecording();
                 }
             } else {
                 silenceStartTimeRef.current = 0;
@@ -375,7 +488,7 @@ export const useWhisperRecognition = ({ onStart, onEnd, onError, onResult, shoul
                 }
             }
         }
-    }, [stop]);
+    }, [finishRecording]);
 
     /**
      * Tenta iniciar com AudioWorklet (thread dedicada, melhor para mobile).
@@ -481,6 +594,8 @@ registerProcessor('audio-capture-processor', AudioCaptureProcessor);
         lpFilter: BiquadFilterNode
     ): void => {
         const processor = audioContext.createScriptProcessor(BUFFER_SIZE, 1, 1);
+        // Guardado pra desconectar no cleanup (antes vazava nó a cada uso).
+        scriptProcessorRef.current = processor;
 
         processor.onaudioprocess = (e) => {
             if (isStoppingRef.current) return;
@@ -506,13 +621,31 @@ registerProcessor('audio-capture-processor', AudioCaptureProcessor);
         // CORRIGIDO: usar MediaStreamDestination em vez de destination real
         // Evita eco no speaker enquanto mantém o ScriptProcessor ativo
         const silentDest = audioContext.createMediaStreamDestination();
+        silentDestRef.current = silentDest;
         processor.connect(silentDest);
 
         console.warn("⚠️ [Whisper Hook] Usando ScriptProcessor (fallback) — sem eco.");
     };
 
-    const start = useCallback(async () => {
-        if (isListening || isProcessing || isLoadingModel) return;
+    /**
+     * Inicia a captura. Retorna false (com feedback via onError) se já houver
+     * sessão ativa — trava síncrona, duplo toque não abre segundo microfone.
+     * Carregamento do modelo NÃO bloqueia: grava enquanto o modelo carrega
+     * e a transcrição espera o carregamento serializado do worker.
+     */
+    const start = useCallback(async (): Promise<boolean> => {
+        if (busyRef.current) {
+            callbacksRef.current.onError?.('busy');
+            return false;
+        }
+        if (typeof window !== 'undefined' && (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia)) {
+            callbacksRef.current.onError?.('insecure-context');
+            callbacksRef.current.onEnd?.();
+            return false;
+        }
+        busyRef.current = true;
+        const sessionGen = ++sessionGenRef.current;
+        const isCurrentSession = () => sessionGenRef.current === sessionGen;
         isStoppingRef.current = false;
 
         // Reset das variáveis de detecção
@@ -526,11 +659,11 @@ registerProcessor('audio-capture-processor', AudioCaptureProcessor);
         audioBufferOffsetRef.current = 0;
         preRollFramesRef.current = [];
 
+        let localStream: MediaStream | null = null;
         try {
             debugLog("⚡ [Whisper Hook] Iniciando captura de áudio...");
             debugLog(`📱 [Whisper Hook] Modo: ${IS_MOBILE ? 'MOBILE' : 'DESKTOP'}`);
 
-            // Configurações de áudio otimizadas
             const audioConstraints: MediaTrackConstraints = {
                 echoCancellation: true,
                 noiseSuppression: true,
@@ -538,37 +671,43 @@ registerProcessor('audio-capture-processor', AudioCaptureProcessor);
                 channelCount: 1,
             };
 
-            // Nem todos os dispositivos mobile suportam sampleRate constraint
-            const stream = await navigator.mediaDevices.getUserMedia({ 
+            localStream = await navigator.mediaDevices.getUserMedia({
                 audio: audioConstraints
             });
-            streamRef.current = stream;
+            if (!isCurrentSession()) {
+                // Cancelado enquanto pedia o mic: não começa a escuta.
+                localStream.getTracks().forEach(track => track.stop());
+                return false;
+            }
+            streamRef.current = localStream;
 
             // Reutilizar AudioContext se possível
             let audioContext = audioContextRef.current;
-            
+
             if (!audioContext || audioContext.state === 'closed') {
-                // Corrigido: Forçar 16000Hz sempre. O Whisper exige 16kHz.
                 audioContext = new (window.AudioContext || (window as any).webkitAudioContext)({
                     sampleRate: 16000
                 });
                 audioContextRef.current = audioContext;
-                workletLoadedRef.current = false; // Resetar flag pois o novo contexto não tem o worklet
+                workletLoadedRef.current = false;
                 debugLog("🔊 [Whisper Hook] Novo AudioContext criado a 16kHz.");
             }
-            
-            // Resume se suspenso (necessário tanto para reutilização quanto para iOS/Android)
+
             if (audioContext.state === 'suspended') {
                 debugLog("⚡ [Whisper Hook] AudioContext suspenso, fazendo resume...");
                 await audioContext.resume();
                 debugLog("✅ [Whisper Hook] AudioContext resumido:", audioContext.state);
             }
+            if (!isCurrentSession()) {
+                disconnectPipeline();
+                stopTracks();
+                return false;
+            }
 
             debugLog(`🔊 [Whisper Hook] SampleRate efetivo: ${audioContext.sampleRate}Hz`);
-            
-            const source = audioContext.createMediaStreamSource(stream);
-            
-            // Cadeia de Filtros (Passa-Banda: 85Hz a 7200Hz — preserva fundamentais da voz e consoantes sibilantes S/T/P/C)
+
+            const source = audioContext.createMediaStreamSource(localStream);
+
             const hpFilter = audioContext.createBiquadFilter();
             hpFilter.type = 'highpass';
             hpFilter.frequency.value = 85;
@@ -578,12 +717,10 @@ registerProcessor('audio-capture-processor', AudioCaptureProcessor);
             lpFilter.type = 'lowpass';
             lpFilter.frequency.value = 7200;
             lpFilter.Q.value = 0.7;
-            
-            // Pré-amplificador (Ganho Adaptativo — REDUZIDO para mobile)
+
             const gainNode = audioContext.createGain();
             gainNode.gain.value = IS_MOBILE ? MOBILE_GAIN : DESKTOP_GAIN;
-            
-            // Compressor (Normaliza o volume da voz — MENOS AGRESSIVO)
+
             const compressor = audioContext.createDynamicsCompressor();
             compressor.threshold.setValueAtTime(COMPRESSOR_THRESHOLD, audioContext.currentTime);
             compressor.knee.setValueAtTime(30, audioContext.currentTime);
@@ -591,13 +728,17 @@ registerProcessor('audio-capture-processor', AudioCaptureProcessor);
             compressor.attack.setValueAtTime(0.003, audioContext.currentTime);
             compressor.release.setValueAtTime(0.25, audioContext.currentTime);
 
-            // Guardar referências dos nós para desconexão limpa
             pipelineNodesRef.current = { source, hpFilter, lpFilter, gainNode, compressor };
 
-            // Tentar AudioWorklet primeiro (melhor para mobile), fallback para ScriptProcessor
             const workletSuccess = await tryAudioWorklet(
                 audioContext, source, gainNode, compressor, hpFilter, lpFilter
             );
+
+            if (!isCurrentSession()) {
+                disconnectPipeline();
+                stopTracks();
+                return false;
+            }
 
             if (!workletSuccess) {
                 useScriptProcessorFallback(
@@ -607,22 +748,97 @@ registerProcessor('audio-capture-processor', AudioCaptureProcessor);
 
             setIsListening(true);
             isListeningRef.current = true;
+            startTimeRef.current = Date.now();
             callbacksRef.current.onStart?.();
+
+            // Watchdog de relógio: se os frames pararem (SO suspendeu o áudio
+            // em background), o teto/sem-fala ainda encerra com honestidade.
+            clearWatchdog();
+            recordingWatchdogRef.current = window.setInterval(() => {
+                if (!isListeningRef.current) return;
+                const elapsed = Date.now() - startTimeRef.current;
+                if (elapsed > MAX_RECORDING_MS
+                    || (!hasSpeechStartedRef.current && elapsed > NO_SPEECH_TIMEOUT_MS)) {
+                    void finishRecording();
+                }
+            }, 500);
+
+            return true;
 
         } catch (err: any) {
             console.error('❌ [Whisper Hook] Erro ao acessar microfone:', err);
-            callbacksRef.current.onError?.(err.name === 'NotAllowedError' ? 'not-allowed' : 'mic-error');
+            // Cleanup total: stream/pipeline de start que falhou no meio não vaza.
+            disconnectPipeline();
+            if (localStream) localStream.getTracks().forEach(track => track.stop());
+            if (streamRef.current === localStream) streamRef.current = null;
+            isListeningRef.current = false;
+            setIsListening(false);
+            if (isCurrentSession()) {
+                busyRef.current = false;
+                const code = err?.name === 'NotAllowedError' || err?.name === 'SecurityError'
+                    ? 'not-allowed'
+                    : err?.name === 'NotFoundError' || err?.name === 'OverconstrainedError'
+                        ? 'mic-not-found'
+                        : 'mic-error';
+                callbacksRef.current.onError?.(code);
+                callbacksRef.current.onEnd?.();
+            }
+            return false;
         }
-    }, [isListening, isProcessing, isLoadingModel, stop, processAudioFrame, disconnectPipeline]);
+    }, [clearWatchdog, disconnectPipeline, finishRecording, stopTracks]);
 
-    // Cleanup: fechar AudioContext ao desmontar
+    // Background: SO pode suspender o áudio e congelar o estado "ouvindo".
+    // Encerra com honestidade em vez de ficar preso.
+    useEffect(() => {
+        const onVisibility = () => {
+            if (document.visibilityState === 'hidden' && (isListeningRef.current || (busyRef.current && !activeRequestIdRef.current))) {
+                sessionGenRef.current++;
+                clearWatchdog();
+                const wasBusy = busyRef.current;
+                busyRef.current = false;
+                isStoppingRef.current = true;
+                isListeningRef.current = false;
+                setIsListening(false);
+                disconnectPipeline();
+                stopTracks();
+                audioBufferOffsetRef.current = 0;
+                if (wasBusy) {
+                    callbacksRef.current.onError?.('interrupted');
+                    callbacksRef.current.onEnd?.();
+                }
+            }
+        };
+        document.addEventListener('visibilitychange', onVisibility);
+        return () => document.removeEventListener('visibilitychange', onVisibility);
+    }, [clearWatchdog, disconnectPipeline, stopTracks]);
+
+    // Cleanup completo ao desmontar: sessão, timers, pipeline, tracks, contexto.
     useEffect(() => {
         return () => {
+            sessionGenRef.current++;
+            activeRequestIdRef.current = null;
+            busyRef.current = false;
+            clearWatchdog();
+            if (processingTimeoutRef.current) {
+                clearTimeout(processingTimeoutRef.current);
+                processingTimeoutRef.current = null;
+            }
+            disconnectPipeline();
+            stopTracks();
             if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
                 audioContextRef.current.close().catch(() => {});
             }
         };
-    }, []);
+    }, [clearWatchdog, disconnectPipeline, stopTracks]);
 
-    return { isListening, isProcessing, isLoadingModel, modelLoadProgress, start, stop };
+    return {
+        isListening,
+        isProcessing,
+        isLoadingModel,
+        modelLoadProgress,
+        start,
+        stop,
+        cancel,
+        isBusy: () => busyRef.current,
+    };
 };

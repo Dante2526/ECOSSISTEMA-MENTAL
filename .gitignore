@@ -22,3 +22,7 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Logs de build locais
+build_output.txt
+build_error.txt

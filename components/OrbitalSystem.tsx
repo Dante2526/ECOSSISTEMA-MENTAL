@@ -8,7 +8,7 @@ const COLORS = [
     { name: 'gray', hex: '#D1D5DB', shadow: 'rgba(209, 213, 219, 0.6)' },
 ];
 
-const MainOrb = memo(({ isListening, isProcessing, onVoiceClick }: { isListening: boolean, isProcessing: boolean, onVoiceClick: () => void }) => (
+const MainOrb = memo(({ isListening, isProcessing, onVoiceClick, voiceMode }: { isListening: boolean, isProcessing: boolean, onVoiceClick: () => void, voiceMode?: 'online' | 'offline' }) => (
     <div className="relative z-30 flex items-center justify-center">
         {/* Camada externa brilho extra de Voice Ativo */}
         {(isListening || isProcessing) && (
@@ -49,17 +49,24 @@ const MainOrb = memo(({ isListening, isProcessing, onVoiceClick }: { isListening
                             <path strokeLinecap="round" strokeLinejoin="round" d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z" />
                         </svg>
                     </div>
-                    <span className="text-cyan-300 font-bold tracking-widest text-xs md:text-sm animate-pulse shadow-black">OUVINDO</span>
+                    <span className="text-cyan-300 font-bold tracking-widest text-xs md:text-sm animate-pulse shadow-black">OUVINDO{voiceMode ? ` • ${voiceMode.toUpperCase()}` : ''}</span>
                 </div>
             )}
 
             {isProcessing && (
                 <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/60 backdrop-blur-[2px] z-10">
                     <div className="w-16 h-16 rounded-full border-4 border-purple-500 border-t-transparent animate-spin mb-2"></div>
-                    <span className="text-purple-300 font-bold tracking-widest text-xs md:text-sm animate-pulse">PROCESSANDO...</span>
+                    <span className="text-purple-300 font-bold tracking-widest text-xs md:text-sm animate-pulse">PROCESSANDO...{voiceMode ? ` ${voiceMode.toUpperCase()}` : ''}</span>
                 </div>
             )}
         </div>
+
+        {/* Indicador discreto de modo de voz (online/offline) */}
+        {voiceMode && !isListening && !isProcessing && (
+            <div className={`absolute -bottom-7 left-1/2 -translate-x-1/2 z-30 px-2.5 py-0.5 rounded-full border text-[10px] font-bold tracking-widest pointer-events-none ${voiceMode === 'online' ? 'bg-emerald-900/70 border-emerald-500/50 text-emerald-300' : 'bg-amber-900/70 border-amber-500/50 text-amber-300'}`}>
+                VOZ {voiceMode.toUpperCase()}
+            </div>
+        )}
 
         {/* Decorative Rings - Ficam atrás do Orbe  */}
         <div className={`absolute inset-[-10px] rounded-full border border-white/30 pointer-events-none transition-all duration-300 ${isListening ? 'border-cyan-400/60 animate-ping opacity-50 scale-125' : 'opacity-10'}`}></div>
@@ -160,9 +167,9 @@ const SatelliteNode: React.FC<{
             {/* Satellites Container - sibling to the orb, so it isn't clipped */}
             <div className="absolute top-0 left-0 w-0 h-0 pointer-events-none z-30">
                 {satellitePositions.map((sat, i) => {
-                    const formattedName = sat.name.includes(' - ')
-                        ? sat.name.replace(' - ', '<br/>')
-                        : sat.name;
+                    // Nome é texto, nunca HTML: quebra em " - " com <br/> do React
+                    // (antes era dangerouslySetInnerHTML com nome editável).
+                    const nameParts = sat.name.split(' - ');
 
                     return (
                         <div
@@ -187,14 +194,18 @@ const SatelliteNode: React.FC<{
                         >
                             <span
                                 className={`text-[9px] font-bold text-center leading-[0.9rem] block px-0.5 w-full break-words ${isHighlighted ? 'text-white' : 'text-gray-100'}`}
-                                dangerouslySetInnerHTML={{ __html: formattedName }}
                                 style={{
-                                    // translateZ(0) promotes the text to its own GPU compositing layer
-                                    // so the counter-rotation never causes sub-pixel CPU jitter
                                     transform: 'rotate(calc(-1 * var(--system-rotation, 0deg))) translateZ(0)',
                                     willChange: 'transform',
                                 }}
-                            />
+                            >
+                                {nameParts.map((part, partIdx) => (
+                                    <React.Fragment key={partIdx}>
+                                        {partIdx > 0 && <br />}
+                                        {part}
+                                    </React.Fragment>
+                                ))}
+                            </span>
                         </div>
                     );
                 })}
@@ -210,6 +221,7 @@ interface OrbitalSystemProps {
     onOrbClick: (systemId: string) => void;
     isListening: boolean;
     isProcessing: boolean;
+    voiceMode?: 'online' | 'offline';
     onVoiceToggle: () => void;
     isAdmin: boolean;
     onAddSystem: () => void;
@@ -229,6 +241,7 @@ const OrbitalSystemComponent: React.ForwardRefRenderFunction<OrbitalSystemRef, O
     onOrbClick,
     isListening,
     isProcessing,
+    voiceMode,
     onVoiceToggle,
     isAdmin,
     onAddSystem,
@@ -768,7 +781,7 @@ const OrbitalSystemComponent: React.ForwardRefRenderFunction<OrbitalSystemRef, O
                     style={{ backfaceVisibility: 'hidden', WebkitBackfaceVisibility: 'hidden' }}
                 >
 
-                    <MainOrb isListening={isListening} isProcessing={isProcessing} onVoiceClick={handleVoiceClick} />
+                    <MainOrb isListening={isListening} isProcessing={isProcessing} voiceMode={voiceMode} onVoiceClick={handleVoiceClick} />
 
                     <div
                         ref={rotationContainerRef}

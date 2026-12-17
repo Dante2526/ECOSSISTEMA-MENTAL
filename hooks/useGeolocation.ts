@@ -1,6 +1,7 @@
 
 import { useState, useCallback, useRef, useEffect } from 'react';
-import { LocationData, OrbitalSystem } from '../types';
+import type { LocationData, OrbitalSystem } from '../types';
+import { isFreshPosition, pickBestPosition } from '../services/voiceLogic';
 
 export function useGeolocation() {
     const [isLocating, setIsLocating] = useState(false);
@@ -109,15 +110,18 @@ export function useGeolocation() {
         setError(null);
 
         const posSamples: LocationData[] = [];
-        
-        // Se já estamos assistindo, usamos a última localização como primeira amostra
-        if (lastLocation) posSamples.push(lastLocation);
-        
+
+        // Última localização só entra se for FRESCA: posição velha respondia
+        // onde a pessoa estava, não onde está.
+        if (lastLocation && isFreshPosition(lastLocation.timestamp, Date.now())) {
+            posSamples.push(lastLocation);
+        }
+
         for (let i = 0; i < samples; i++) {
             try {
                 const pos = await getCurrentPosition();
                 posSamples.push(pos);
-                await new Promise(r => setTimeout(r, 500));
+                if (i < samples - 1) await new Promise(r => setTimeout(r, 500));
             } catch (e) {
                 console.warn(`Amostra ${i+1} falhou, continuando...`);
             }
@@ -125,15 +129,11 @@ export function useGeolocation() {
 
         setIsLocating(false);
 
-        if (posSamples.length === 0) {
-            throw new Error("Não foi possível obter nenhuma amostra de GPS estável.");
+        const best = pickBestPosition(posSamples, Date.now());
+        if (!best) {
+            throw new Error("Não foi possível obter uma posição de GPS atual.");
         }
-
-        return posSamples.reduce((best, current) => {
-            if (!best.accuracy) return current;
-            if (!current.accuracy) return best;
-            return current.accuracy < best.accuracy ? current : best;
-        });
+        return best;
     }, [getCurrentPosition, lastLocation]);
 
     const calculateDistance = (lat1: number, lon1: number, lat2: number, lon2: number): number => {

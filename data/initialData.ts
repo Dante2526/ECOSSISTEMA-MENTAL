@@ -1,4 +1,4 @@
-import { OrbitalSystem } from '../types';
+import type { OrbitalSystem } from '../types';
 
 export const orbitalSystemsData: OrbitalSystem[] = [
   {

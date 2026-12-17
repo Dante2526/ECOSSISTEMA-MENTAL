@@ -1,5 +1,5 @@
 
-import { OrbitalSystem, SearchItem } from '../types';
+import type { OrbitalSystem, SearchItem, Tour } from '../types';
 
 export function normalizeText(text: string | null | undefined): string {
     if (!text) return '';
@@ -14,8 +14,13 @@ export function normalizeText(text: string | null | undefined): string {
 }
 
 export function applyPhoneticCorrections(transcript: string): string {
+    // "em" sozinho pode ser o Whisper ouvindo "um" (linha 01 existe);
+    // em frase é preposição e nunca vira número.
+    const whole = transcript.trim().toLowerCase().replace(/[.?!]$/, '');
+    if (whole === 'em' || whole === 'linha em') return '1';
     // Mapeamento exaustivo de números por extenso para dígitos
-        // Mapeamento exaustivo de números por extenso para dígitos
+
+    // Mapeamento exaustivo de números por extenso para dígitos
     const numberMap: { [key: string]: string } = {
         'zero': '0', 'um': '1', 'uma': '1', 'dois': '2', 'duas': '2', 'tres': '3', 'três': '3',
         'quatro': '4', 'cinco': '5', 'seis': '6', 'meia': '6', 'sete': '7',
@@ -32,8 +37,10 @@ export function applyPhoneticCorrections(transcript: string): string {
         'cento e oitenta e sete': '187', 'oitenta e sete': '187', 'cento oitenta e sete': '187',
         'cento e cinquenta e nove': '159', 'cento cinquenta e nove': '159',
         '150 y 50': '151', '150 e 50': '151', 'zero um': '01', 'zero 1': '01',
-        'hum': 'um', 'em': '1', 'hum um': '01', 'hum 1': '01', 'zero hum': '01',
-        'dos': '2', 'doix': '2', 'mea': '6', 'ocho': '8', 'oi': '8', 'seche': '7', 'sechi': '7', 'cincu': '5', 'sim': '5', 'trex': '3',
+        'hum': 'um', 'hum um': '01', // 'em' é preposição, não vira '1' 'hum 1': '01', 'zero hum': '01',
+        // 'sim'/'oi' NÃO viram número: não existe linha 5 nem 8 no catálogo
+        // (data/initialData.ts) e palavra comum não pode virar código.
+        'doix': '2', 'mea': '6', 'seche': '7', 'sechi': '7', 'trex': '3',
         // Códigos de Orbe (TP2B, etc)
         'tp dois b': 'tp2b', 'tp 2 b': 'tp2b', 'tp 02b': 'tp2b',
         'tp doisb': 'tp2b', 'tepe': 'tp', 'te pe': 'tp', 'tp2 b': 'tp2b',
@@ -60,8 +67,10 @@ export function applyPhoneticCorrections(transcript: string): string {
         'um seis cinco': '165', '15': '165',
         'um seis seis': '166', '16': '166',
         'um seis sete': '167', '17': '167',
-        'um seis oito': '168', '18': '168',
-        'meio': '6', 'mei': '6',
+        // '18' NÃO vira '168': nenhum dos dois existe no catálogo.
+        // Já 11–17→161–167 e 87→187 são intencionais e provados no catálogo:
+        // linhas curtas 11–17/87 não existem; 161–167/187 existem.
+        'um seis oito': '168',
         // Confusões Fonéticas T/D e P/B (Offline Whisper)
         'dp': 'tp', 'depe': 'tp', 'de pe': 'tp', 'dp01': 'tp01', 'dp1': 'tp1',
         'b13': 'p13', 'b 13': 'p13', 'be 13': 'p13', 'b13b': 'p13b', 'b13 b': 'p13b',
@@ -147,12 +156,12 @@ export function applyPhoneticCorrections(transcript: string): string {
 
     // 3. Inteligência de Troca (Swap) para a faixa 160/150
     // IMPORTANTE: 151, 152, 158 e 159 são linhas REAIS do pátio! Apenas 150, 153, 154, 155, 156 e 157 são erros fonéticos da faixa 160.
-    const invalid150s = ['150', '153', '154', '155', '156', '157']; 
+    const invalid150s = ['150', '153', '154', '155', '156', '157'];
     invalid150s.forEach(num => {
-        if (corrected.includes(num)) {
-            const mappedNum = num.replace('15', '16');
-            corrected = corrected.replace(num, mappedNum);
-        }
+        // Fronteira de palavra e TODAS as ocorrências: "1500" não vira "1600"
+        // e "150 para 153" corrige os dois lados do De-Para.
+        const mappedNum = num.replace('15', '16');
+        corrected = corrected.replace(new RegExp(`\\b${num}\\b`, 'g'), mappedNum);
     });
 
     // 4. Remover filler words (especialmente no início e conectores soltos)
@@ -228,12 +237,12 @@ export function buildSearchCache(systems: OrbitalSystem[]): SearchItem[] {
         cache.push({
             systemId: system.id,
             text: fullSystemName,
-            imageUrls: system.modalUrls,
+            imageUrls: Array.isArray(system.modalUrls) ? system.modalUrls : [],
             type: 'fulltext'
         });
         
-        system.satellites.forEach(satellite => {
-            const satelliteName = normalizeText(satellite.name);
+        (Array.isArray(system.satellites) ? system.satellites : []).forEach(satellite => {
+            const satelliteName = normalizeText(satellite?.name);
             if (satelliteName) {
                 cache.push({
                     systemId: system.id,
@@ -435,5 +444,44 @@ export function parseFromToCommand(text: string): { from: string, to: string } |
         }
     }
 
+    return null;
+}
+
+/**
+ * Tour só com intenção clara: "vamos para a oficina", "tour do freio",
+ * nome completo. Palavra única ("oficina", "freio", "passageiro") é busca,
+ * não tour — e transcript vazio nunca casa com tour nenhum.
+ */
+export function matchTourByVoice(transcript: string, tours: Tour[]): Tour | null {
+    if (!transcript || !Array.isArray(tours)) return null;
+    const words = transcript
+        .toLowerCase()
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/[^a-z0-9 ]/g, ' ')
+        .split(/\s+/)
+        .filter(Boolean);
+    if (words.length < 2) return null; // palavra única vai pra busca
+    if (words.some(w => /\d/.test(w))) return null; // "oficina 01" é sistema
+
+    const hasIntent = words.includes('tour')
+        || words.includes('vamos') || words.includes('vamu') || words.includes('vamus')
+        || words.includes('bora')
+        || (words.includes('ir') && words.includes('para'));
+    if (!hasIntent) return null;
+
+    const stopWords = new Set(['vamos', 'vamu', 'vamus', 'bora', 'para', 'pra', 'pro', 'a', 'o', 'ao', 'tour', 'ir']);
+    for (const tour of tours) {
+        const destinationWords = tour.name
+            .toLowerCase()
+            .normalize("NFD")
+            .replace(/[\u0300-\u036f]/g, "")
+            .replace(/[^a-z0-9 ]/g, ' ')
+            .split(/\s+/)
+            .filter(w => w && !stopWords.has(w));
+        if (destinationWords.length === 0) continue;
+        // Cabeça do destino ("oficina", "freio"...) precisa estar na fala.
+        if (words.includes(destinationWords[0])) return tour;
+    }
     return null;
 }

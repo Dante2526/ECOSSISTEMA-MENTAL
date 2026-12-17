@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { OrbitalSystem } from '../types';
 import { whisperWorkerManager, WhisperWorkerMessage } from '../services/whisperWorkerManager';
 
@@ -7,234 +7,248 @@ export interface PreloadProgress {
     completedItems: number;
     percentage: number;
     isFinished: boolean;
+    /** true quando algo falhou e ainda NÃO está pronto offline. */
+    failed: boolean;
     statusText: string;
+    retry: () => void;
 }
 
-export const usePreloadProgress = (systems: OrbitalSystem[]) => {
-    const [progress, setProgress] = useState<PreloadProgress>({
+const CACHE_FLAG = 'ecossistema_offline_ready_v3';
+const LEGACY_CACHE_FLAG = 'ecossistema_offline_ready_v2';
+/** Flag velha não prova nada: revalida contra o cache/modelo de verdade. */
+const FLAG_MAX_AGE_MS = 25 * 24 * 60 * 60 * 1000;
+
+interface OfflineReadyFlag {
+    verifiedAt: number;
+    model: boolean;
+    imagesOk: number;
+    imagesTotal: number;
+}
+
+function readFlag(): OfflineReadyFlag | null {
+    try {
+        const raw = localStorage.getItem(CACHE_FLAG);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed.verifiedAt !== 'number' || parsed.model !== true) return null;
+        return parsed as OfflineReadyFlag;
+    } catch (_) {
+        return null;
+    }
+}
+
+function writeFlag(flag: OfflineReadyFlag) {
+    try { localStorage.setItem(CACHE_FLAG, JSON.stringify(flag)); } catch (_) {}
+}
+
+function clearFlag() {
+    try {
+        localStorage.removeItem(CACHE_FLAG);
+        localStorage.removeItem(LEGACY_CACHE_FLAG);
+    } catch (_) {}
+}
+
+/** Prova real de modelo em cache (Cache API), não só flag gravada. */
+async function modelInCache(): Promise<boolean> {
+    try {
+        if (!('caches' in window)) return false;
+        const names = await caches.keys();
+        for (const name of names) {
+            const cache = await caches.open(name);
+            const keys = await cache.keys();
+            if (keys.some(req => /whisper-tiny|onnx-community/i.test(req.url))) return true;
+        }
+        return false;
+    } catch (_) {
+        return false;
+    }
+}
+
+async function preloadImageToCache(url: string): Promise<boolean> {
+    try {
+        if ('caches' in window) {
+            const cache = await caches.open('local-railway-assets-cache');
+            const cached = await cache.match(url);
+            if (cached) return true;
+            const response = await fetch(url);
+            if (!response.ok) return false; // imagem que falhou NÃO conta como baixada
+            await cache.put(url, response);
+            return true;
+        }
+        throw new Error('Cache API não suportado');
+    } catch (_) {
+        return new Promise<boolean>((resolve) => {
+            const img = new Image();
+            img.onload = () => resolve(true);
+            img.onerror = () => resolve(false);
+            img.src = url;
+        });
+    }
+}
+
+/**
+ * Dono ÚNICO do pré-carregamento offline (modelo Whisper + imagens).
+ * Só declara "100% offline" com prova: PRELOAD_DONE do worker (modelo
+ * carregou de verdade) E todas as imagens em cache. Falha não completa
+ * a barrinha — marca failed, rebaixa flag mentirosa e tenta de novo
+ * quando a rede voltar (ou pelo retry manual).
+ */
+export const usePreloadProgress = (systems: OrbitalSystem[]): PreloadProgress => {
+    const [progress, setProgress] = useState<Omit<PreloadProgress, 'retry'>>({
         totalItems: 0,
         completedItems: 0,
         percentage: 0,
-        isFinished: true, // Começa assumindo finalizado se não houver o que baixar
+        isFinished: false,
+        failed: false,
         statusText: '',
     });
+    const runGenRef = useRef(0);
+    const urlsKeyRef = useRef('');
+    const failedRef = useRef(false);
+    const systemsRef = useRef(systems);
+    systemsRef.current = systems;
 
-    // Usamos ref para rastrear progresso atual síncronamente sem dependencia de effect callback
-    const progressState = useRef({
-        total: 0,
-        completed: 0,
-    });
+    const run = useCallback(async (gen: number) => {
+        const isCurrent = () => runGenRef.current === gen;
+        const currentSystems = systemsRef.current;
 
-    useEffect(() => {
-        // 1. Verificar no localStorage se nós JÁ finalizamos o download 100% no passado
-        // para não encher a tela do usuário com contadores desnecessários em visitas futuras.
-        const CACHE_FLAG = 'ecossistema_offline_ready_v2';
-        if (localStorage.getItem(CACHE_FLAG) === 'true') {
-            setProgress(prev => ({ ...prev, isFinished: true, percentage: 100 }));
-
-            // Mesmo com flag, disparamos os pré-carregamentos SILENCIOSOS apenas
-            // para puxar imagens novas que tenham entrado em atualizações
-            silentPreloadAll(systems);
-            return;
-        }
-
-        // 2. Coletar todas as URLs que precisamos garantir cache
-        const urlsToCache = new Set<string>();
-        urlsToCache.add("/images/MINHA-LOGO.svg");
-        urlsToCache.add("/images/Layout-1-page-0001.webp"); // Mapa
-
-        systems.forEach(system => {
-            urlsToCache.add(system.iconUrl);
-            system.modalUrls.forEach(url => urlsToCache.add(url));
+        const urlsToCache = new Set<string>(['/images/MINHA-LOGO.svg', '/images/Layout-1-page-0001.webp']);
+        currentSystems.forEach(system => {
+            if (system.iconUrl) urlsToCache.add(system.iconUrl);
+            (system.modalUrls || []).forEach(url => urlsToCache.add(url));
         });
-
         const urls = Array.from(urlsToCache);
-        // Peso maior pro arquivo do Whisper por ser maior, para fluir bem na barra
-        const WHISPER_WEIGHT = 70; 
-        const totalDownloads = urls.length + WHISPER_WEIGHT;
+        const WHISPER_WEIGHT = 70;
+        const total = urls.length + WHISPER_WEIGHT;
 
-        progressState.current.total = totalDownloads;
-        progressState.current.completed = 0;
+        let imagesOk = 0;
+        let imagesSettled = 0;
+        let whisperWeightDone = 0;
+        let modelDone = false;
+        let modelFailed = false;
 
-        setProgress({
-            totalItems: totalDownloads,
-            completedItems: 0,
-            percentage: 0,
-            isFinished: false,
-            statusText: `Iniciando cache...`,
-        });
-
-        // Função auxiliar para atualizar UI
-        const tickProgress = (weight: number = 1) => {
-            progressState.current.completed += weight;
-            const currentComplete = progressState.current.completed;
-            const total = progressState.current.total;
-
-            let perc = Math.round((currentComplete / total) * 100);
-            if (perc > 100) perc = 100;
-
-            const finished = currentComplete >= total - 0.1;
-
+        const publish = () => {
+            if (!isCurrent()) return;
+            const completed = imagesOk + whisperWeightDone;
+            const settled = imagesSettled >= urls.length && (modelDone || modelFailed);
+            const allOk = modelDone && imagesOk >= urls.length;
+            const failed = settled && !allOk;
+            failedRef.current = failed;
+            const percentage = allOk ? 100 : Math.min(99, Math.floor((completed / total) * 100));
             setProgress({
                 totalItems: total,
-                completedItems: currentComplete,
-                percentage: perc,
-                isFinished: finished,
-                statusText: finished ? "✅ Sistema 100% para uso offline!" : `Baixando IA para uso offline: ${perc}% `,
+                completedItems: completed,
+                percentage,
+                isFinished: allOk,
+                failed,
+                statusText: allOk
+                    ? '✅ Sistema 100% para uso offline!'
+                    : failed
+                        ? modelFailed
+                            ? '⚠️ IA offline ainda não baixada. Tentaremos de novo com internet.'
+                            : '⚠️ Algumas imagens ainda não baixaram para uso offline.'
+                        : `Baixando para uso offline: ${percentage}%`,
             });
-
-            if (finished) {
-                localStorage.setItem(CACHE_FLAG, 'true');
+            if (allOk) {
+                writeFlag({ verifiedAt: Date.now(), model: true, imagesOk, imagesTotal: urls.length });
+            } else if (failed) {
+                clearFlag(); // nunca manter "pronto" sem prova
             }
         };
 
-        // 3. Pré-carregar Imagens (lotes de 5 para não travar a UI) usando Cache API para garantir persistência offline
-        const BATCH_SIZE = 5;
-        let i = 0;
+        // Flag existente só vale se recente E modelo provado em cache.
+        // Mesmo assim o worker confirma carregando (PRELOAD_DONE) nesta sessão.
+        const flag = readFlag();
+        const flagFresh = !!flag && (Date.now() - flag.verifiedAt) < FLAG_MAX_AGE_MS;
+        if (flag && !flagFresh) clearFlag();
+        if (flagFresh && !(await modelInCache()) && !navigator.onLine) {
+            // Flag dizia pronto, cache não tem modelo e não há rede: rebaixa.
+            clearFlag();
+        }
+        if (!isCurrent()) return;
+        publish();
 
-        const preloadImageToCache = async (url: string) => {
-            try {
-                if ('caches' in window) {
-                    const cache = await caches.open('local-railway-assets-cache');
-                    const cachedResponse = await cache.match(url);
-                    if (cachedResponse) {
-                        return; // Já está no cache
-                    }
-                    const response = await fetch(url);
-                    if (response.ok) {
-                        await cache.put(url, response);
-                    }
-                } else {
-                    throw new Error('Cache API não suportado');
-                }
-            } catch (err) {
-                // Fallback tradicional se o fetch falhar ou não suportar caches
-                await new Promise<void>((resolve) => {
-                    const img = new Image();
-                    img.onload = img.onerror = () => resolve();
-                    img.src = url;
-                });
+        // Imagens em lotes de 5, com cancelamento por geração.
+        const loadImages = async () => {
+            for (let i = 0; i < urls.length; i += 5) {
+                if (!isCurrent()) return;
+                const batch = urls.slice(i, i + 5);
+                await Promise.all(batch.map(async (url) => {
+                    const ok = await preloadImageToCache(url);
+                    if (!isCurrent()) return;
+                    imagesSettled++;
+                    if (ok) imagesOk++;
+                    publish();
+                }));
+                await new Promise(r => setTimeout(r, 50));
             }
         };
 
-        const loadNextBatch = async () => {
-            if (i >= urls.length) return;
-
-            const batch = urls.slice(i, i + BATCH_SIZE);
-            i += BATCH_SIZE;
-
-            // Executa o lote de downloads concorrentemente
-            await Promise.all(batch.map(async (url) => {
-                await preloadImageToCache(url);
-                tickProgress(1); // Imagens = peso 1
-            }));
-
-            setTimeout(loadNextBatch, 50); // Respirar UI antes do próximo lote
-        };
-
-        setTimeout(() => {
-            loadNextBatch();
-        }, 500);
-
-        // 4. Pré-carregar Model Whisper (Xenova) via gerenciador unificado
-        let unsubscribeWhisper: (() => void) | null = null;
-        let lastTickWeight = 0;
-
-        const preloadWhisperModel = () => {
-            if (localStorage.getItem(CACHE_FLAG) === 'true') return;
-            
-            console.log("⚡ [PWA] Conectando ao Worker compartilhado para download da IA...");
-            
-            unsubscribeWhisper = whisperWorkerManager.subscribe((data: WhisperWorkerMessage) => {
-                const { type, progress } = data;
-
-                if (type === 'PRELOAD_PROGRESS') {
-                    // progress vem de 0 a 100
-                    const currentProgress = typeof progress === 'number' ? progress : 0;
-                    const currentWeight = (currentProgress / 100) * WHISPER_WEIGHT;
-                    const tickDiff = currentWeight - lastTickWeight;
-                    
-                    if (tickDiff > 0.1 || currentProgress === 100) {
-                        tickProgress(tickDiff);
-                        lastTickWeight = currentWeight;
-                    }
-                } else if (type === 'PRELOAD_DONE') {
-                    console.log("⚡ [PWA] Worker finalizou download da IA com sucesso.");
-                    const remaining = WHISPER_WEIGHT - lastTickWeight;
-                    if (remaining > 0) tickProgress(remaining);
-                    if (unsubscribeWhisper) {
-                        unsubscribeWhisper();
-                        unsubscribeWhisper = null;
-                    }
-                } else if (type === 'PRELOAD_ERROR') {
-                    console.warn("⚠️ [PWA] Aviso no download do Whisper:", data.error);
-                    // Pular peso para não travar a barra se falhar (ex: sem internet já no começo)
-                    const remaining = WHISPER_WEIGHT - lastTickWeight;
-                    if (remaining > 0) tickProgress(remaining);
-                    if (unsubscribeWhisper) {
-                        unsubscribeWhisper();
-                        unsubscribeWhisper = null;
-                    }
+        // Modelo via worker compartilhado (carregamento serializado lá dentro).
+        const modelPromise = new Promise<void>((resolve) => {
+            let settled = false;
+            const finish = () => {
+                if (settled) return;
+                settled = true;
+                unsubscribe();
+                resolve();
+            };
+            let unsubscribe: () => void = () => {};
+            unsubscribe = whisperWorkerManager.subscribe((data: WhisperWorkerMessage) => {
+                if (!isCurrent()) { finish(); return; }
+                if (data.type === 'PRELOAD_PROGRESS' && typeof data.progress === 'number') {
+                    whisperWeightDone = Math.max(whisperWeightDone, (Math.min(100, data.progress) / 100) * WHISPER_WEIGHT);
+                    publish();
+                } else if (data.type === 'PRELOAD_DONE') {
+                    modelDone = true;
+                    whisperWeightDone = WHISPER_WEIGHT;
+                    publish();
+                    finish();
+                } else if (data.type === 'PRELOAD_ERROR') {
+                    modelFailed = true;
+                    publish();
+                    finish();
                 }
             });
-
             whisperWorkerManager.preload();
-        };
-
-        const timerId = setTimeout(preloadWhisperModel, 1000);
-
-        return () => {
-            clearTimeout(timerId);
-            if (unsubscribeWhisper) {
-                unsubscribeWhisper();
-            }
-        };
-
-    }, [systems]);
-
-
-    const silentPreloadAll = (systems: OrbitalSystem[]) => {
-        // Usado para visitas subsequentes: apenas chuta as requisições em background
-        // para o Service Worker pegar imagens novas se houverem, sem mexer na UI
-        const urlsToCache = new Set<string>(["/images/MINHA-LOGO.svg", "/images/Layout-1-page-0001.webp"]);
-        systems.forEach(system => {
-            urlsToCache.add(system.iconUrl);
-            system.modalUrls.forEach(url => urlsToCache.add(url));
         });
-        const urls = Array.from(urlsToCache);
 
-        const preloadImageToCache = async (url: string) => {
-            try {
-                if ('caches' in window) {
-                    const cache = await caches.open('local-railway-assets-cache');
-                    const cachedResponse = await cache.match(url);
-                    if (cachedResponse) return;
-                    const response = await fetch(url);
-                    if (response.ok) {
-                        await cache.put(url, response);
-                    }
-                }
-            } catch (_) {
-                new Image().src = url;
-            }
+        await Promise.all([loadImages(), modelPromise]);
+        if (isCurrent()) publish();
+    }, []);
+
+    const retry = useCallback(() => {
+        failedRef.current = false;
+        const gen = ++runGenRef.current;
+        void run(gen);
+    }, [run]);
+
+    // Roda quando o conjunto de URLs muda de verdade — não a cada render/save.
+    useEffect(() => {
+        const urls = new Set<string>();
+        systems.forEach(system => {
+            if (system.iconUrl) urls.add(system.iconUrl);
+            (system.modalUrls || []).forEach(url => urls.add(url));
+        });
+        const key = Array.from(urls).sort().join('|');
+        if (key === urlsKeyRef.current) return;
+        urlsKeyRef.current = key;
+        const gen = ++runGenRef.current;
+        const timer = setTimeout(() => { void run(gen); }, 500);
+        return () => clearTimeout(timer);
+    }, [systems, run]);
+
+    // Rede voltou e algo tinha falhado: tenta de novo sozinho.
+    useEffect(() => {
+        const onOnline = () => {
+            if (failedRef.current) retry();
         };
+        window.addEventListener('online', onOnline);
+        return () => window.removeEventListener('online', onOnline);
+    }, [retry]);
 
-        let i = 0;
-        const loadNextBatch = async () => {
-            if (i >= urls.length) return;
-            const batch = urls.slice(i, i + 5);
-            i += 5;
-            await Promise.all(batch.map(url => preloadImageToCache(url)));
-            setTimeout(loadNextBatch, 100);
-        };
-        setTimeout(loadNextBatch, 2000);
+    // Desmontar cancela a rodada (timers/lotes checam a geração).
+    useEffect(() => () => { runGenRef.current++; }, []);
 
-        // Inicializa silenciosamente o modelo Whisper do cache local para a memória RAM em background
-        setTimeout(() => {
-            whisperWorkerManager.preload();
-        }, 1200);
-    };
-
-
-    return progress;
+    return { ...progress, retry };
 };

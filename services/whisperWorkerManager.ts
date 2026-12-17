@@ -12,6 +12,10 @@ export interface WhisperWorkerMessage {
     status?: string;
     progress?: number;
     file?: string;
+    /** ID da requisição de transcrição — resposta velha é descartada por quem pediu. */
+    requestId?: number;
+    /** Motivo de RESULT vazio: 'no-speech' | 'not-understood'. */
+    reason?: string;
 }
 
 type MessageListener = (data: WhisperWorkerMessage) => void;
@@ -22,6 +26,8 @@ class WhisperWorkerManager {
     private preloaded = false;
     private preloading = false;
     private processing = false;
+    private nextRequestId = 1;
+    private activeRequestId: number | null = null;
 
     private getWorker(): Worker | null {
         if (typeof window === 'undefined' || typeof Worker === 'undefined') {
@@ -49,7 +55,12 @@ class WhisperWorkerManager {
                 } else if (data.type === 'PRELOAD_ERROR') {
                     this.preloading = false;
                 } else if (data.type === 'RESULT' || data.type === 'ERROR') {
-                    this.processing = false;
+                    // Só a resposta da requisição ativa encerra o processamento;
+                    // resposta tardia de requisição velha não mexe no estado.
+                    if (data.requestId === undefined || data.requestId === this.activeRequestId) {
+                        this.processing = false;
+                        this.activeRequestId = null;
+                    }
                 }
 
                 // Notificar todos os ouvintes inscritos
@@ -65,8 +76,11 @@ class WhisperWorkerManager {
             this.worker.onerror = (event: ErrorEvent) => {
                 event?.preventDefault?.();
                 const wasProcessing = this.processing;
+                const crashedRequestId = this.activeRequestId ?? undefined;
                 this.preloading = false;
                 this.processing = false;
+                this.activeRequestId = null;
+                this.preloaded = false;
 
                 // Descarta a instância defeituosa/reclamada pelo SO para permitir recriação futura
                 try {
@@ -78,8 +92,8 @@ class WhisperWorkerManager {
                 console.warn("⚠️ [WhisperManager] Worker encerrado ou indisponível:", reason);
 
                 const responseData: WhisperWorkerMessage = wasProcessing
-                    ? { type: 'ERROR', error: 'worker-crash' }
-                    : { type: 'PRELOAD_ERROR', error: reason };
+                    ? { type: 'ERROR', error: 'worker-crash', requestId: crashedRequestId }
+                    : { type: 'PRELOAD_ERROR', error: 'model-load-failed' };
 
                 this.listeners.forEach(listener => {
                     try {
@@ -90,14 +104,17 @@ class WhisperWorkerManager {
 
             this.worker.onmessageerror = (event) => {
                 const wasProcessing = this.processing;
+                const failedRequestId = this.activeRequestId ?? undefined;
                 this.preloading = false;
                 this.processing = false;
+                this.activeRequestId = null;
                 console.warn("⚠️ [WhisperManager] Erro de serialização no worker:", event);
 
                 if (wasProcessing) {
                     const errorData: WhisperWorkerMessage = {
                         type: 'ERROR',
-                        error: 'worker-serialization-error'
+                        error: 'worker-crash',
+                        requestId: failedRequestId
                     };
                     this.listeners.forEach(listener => {
                         try {
@@ -143,7 +160,7 @@ class WhisperWorkerManager {
 
         const worker = this.getWorker();
         if (!worker) {
-            this.listeners.forEach(l => l({ type: 'PRELOAD_ERROR', error: 'worker-unavailable' }));
+            this.listeners.forEach(l => l({ type: 'PRELOAD_ERROR', error: 'model-load-failed' }));
             return;
         }
 
@@ -160,24 +177,37 @@ class WhisperWorkerManager {
      * Envia buffer de áudio (16kHz) para o worker transcrever.
      * Utiliza Transferable Objects para zero-copy.
      */
-    public processAudio(audio: Float32Array, language: string = 'portuguese'): void {
+    /**
+     * Retorna o ID da requisição. Quem pediu guarda o ID e ignora qualquer
+     * RESULT/ERROR com ID diferente (resposta tardia pós-timeout, por exemplo).
+     */
+    public processAudio(audio: Float32Array, language: string = 'portuguese'): number {
+        const requestId = this.nextRequestId++;
         const worker = this.getWorker();
         if (!worker) {
-            this.listeners.forEach(l => l({ type: 'ERROR', error: 'worker-unavailable' }));
-            return;
+            this.listeners.forEach(l => l({ type: 'ERROR', error: 'model-error', requestId }));
+            return requestId;
         }
 
         this.processing = true;
+        this.activeRequestId = requestId;
         try {
             worker.postMessage({
                 audio,
-                language
+                language,
+                requestId
             }, [audio.buffer]);
         } catch (err) {
             this.processing = false;
+            this.activeRequestId = null;
             console.warn("⚠️ [WhisperManager] Falha ao enviar áudio para o worker:", err);
-            this.listeners.forEach(l => l({ type: 'ERROR', error: 'worker-post-failed' }));
+            this.listeners.forEach(l => l({ type: 'ERROR', error: 'model-error', requestId }));
         }
+        return requestId;
+    }
+
+    public isProcessing(): boolean {
+        return this.processing;
     }
 
     public isPreloaded(): boolean {

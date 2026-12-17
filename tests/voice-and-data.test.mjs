@@ -1,0 +1,162 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { decideVoiceMode, pickBestAlternative, pickBestPosition, crossedDistanceThreshold, shouldRearmDistanceAlert } from '../services/voiceLogic.ts';
+import { applyPhoneticCorrections, matchTourByVoice, buildSearchCache, findMatchingItems } from '../services/searchService.ts';
+import { mergeSystems, mergeTours, sanitizeSystem } from '../services/dataMerge.ts';
+
+// ---------- decisão de modo online/offline ----------
+test('modo: online com Web Speech vai online', () => {
+  assert.equal(decideVoiceMode({ isOnline: true, hasWebSpeechAPI: true, lastNetworkFailureAt: 0, now: 1000 }), 'online');
+});
+test('modo: offline ou sem Web Speech vai offline', () => {
+  assert.equal(decideVoiceMode({ isOnline: false, hasWebSpeechAPI: true, lastNetworkFailureAt: 0, now: 1000 }), 'offline');
+  assert.equal(decideVoiceMode({ isOnline: true, hasWebSpeechAPI: false, lastNetworkFailureAt: 0, now: 1000 }), 'offline');
+});
+test('modo: falha de rede recente não queima outra tentativa (Wi-Fi sem internet)', () => {
+  const now = 1_000_000;
+  assert.equal(decideVoiceMode({ isOnline: true, hasWebSpeechAPI: true, lastNetworkFailureAt: now - 5_000, now }), 'offline');
+  assert.equal(decideVoiceMode({ isOnline: true, hasWebSpeechAPI: true, lastNetworkFailureAt: now - 120_000, now }), 'online');
+});
+
+// ---------- alternativas de transcrição ----------
+test('alternativas: quem casa com comando conhecido ganha da 1ª hipótese', () => {
+  const alts = [
+    { transcript: 'cento e cinquenta', confidence: 0.9 },
+    { transcript: '151', confidence: 0.4 },
+  ];
+  const best = pickBestAlternative(alts, (t) => (t === '151' ? 2 : 0));
+  assert.equal(best.transcript, '151');
+});
+test('alternativas: sem score vale confiança, não só a primeira', () => {
+  const best = pickBestAlternative([
+    { transcript: 'freio', confidence: 0.3 },
+    { transcript: 'oficina', confidence: 0.8 },
+  ]);
+  assert.equal(best.transcript, 'oficina');
+  assert.equal(pickBestAlternative([]), null);
+  assert.equal(pickBestAlternative([{ transcript: '  ', confidence: 1 }]), null);
+});
+
+// ---------- parser fonético × catálogo real ----------
+test('parser: 11–17 e 87 são intencionais (curtas não existem, 161–167/187 existem)', () => {
+  assert.equal(applyPhoneticCorrections('11'), '161');
+  assert.equal(applyPhoneticCorrections('17'), '167');
+  assert.equal(applyPhoneticCorrections('87'), '187');
+});
+test('parser: 18 não vira 168 (nenhum dos dois existe no catálogo)', () => {
+  assert.equal(applyPhoneticCorrections('18'), '18');
+});
+test('parser: palavra comum não vira código (sim/oi/em)', () => {
+  assert.equal(applyPhoneticCorrections('sim'), 'sim');
+  assert.equal(applyPhoneticCorrections('oi'), 'oi');
+  assert.ok(!applyPhoneticCorrections('linhas em oficina').includes('1'));
+  assert.equal(applyPhoneticCorrections('em'), '1'); // transcript inteiro: Whisper ouviu "um"
+  assert.ok(!applyPhoneticCorrections('passagem em nível 201').startsWith('passagem 1'));
+});
+test('parser: troca 150→160 com fronteira de palavra e todas as ocorrências', () => {
+  assert.equal(applyPhoneticCorrections('1500'), '1500');
+  const both = applyPhoneticCorrections('150 para 153');
+  assert.ok(both.includes('160') && both.includes('163'), both);
+  assert.equal(applyPhoneticCorrections('151'), '151');
+});
+
+// ---------- tour só com intenção clara ----------
+const tours = [
+  { id: 'tour-oficina', name: 'Vamos para a Oficina Central!', steps: [] },
+  { id: 'tour-freio', name: 'Vamos para o Freio!', steps: [] },
+  { id: 'tour-passageiro', name: 'Vamos para o Passageiro!', steps: [] },
+];
+test('tour: palavra única vai pra busca, não inicia tour', () => {
+  assert.equal(matchTourByVoice('oficina', tours), null);
+  assert.equal(matchTourByVoice('freio', tours), null);
+  assert.equal(matchTourByVoice('passageiro', tours), null);
+  assert.equal(matchTourByVoice('', tours), null);
+  assert.equal(matchTourByVoice('...', tours), null);
+});
+test('tour: intenção clara inicia o tour certo', () => {
+  assert.equal(matchTourByVoice('vamos para a oficina', tours)?.id, 'tour-oficina');
+  assert.equal(matchTourByVoice('tour do freio', tours)?.id, 'tour-freio');
+  assert.equal(matchTourByVoice('bora pro passageiro', tours)?.id, 'tour-passageiro');
+  assert.equal(matchTourByVoice('vamos para a oficina 01', tours), null);
+});
+
+// ---------- busca não quebra com dado torto ----------
+test('busca: sistema sem satellites/modalUrls não derruba o cache', () => {
+  const cache = buildSearchCache([
+    { id: 'a', name: 'OFICINA', iconUrl: '', modalUrls: undefined, satellites: undefined },
+    { id: 'b', name: 'FREIO', iconUrl: '', modalUrls: ['/x.png'], satellites: [{ name: '65B' }, { name: null }] },
+  ]);
+  assert.ok(cache.length >= 2);
+  assert.equal(findMatchingItems('65b', cache)[0]?.systemId, 'b');
+});
+
+// ---------- mescla de dados salvos ----------
+const initial = [
+  { id: 'watchSystem1', name: 'UM', iconUrl: '/1.png', modalUrls: ['/1.png'], satellites: [{ name: '151' }] },
+  { id: 'watchSystem2', name: 'DOIS', iconUrl: '/2.png', modalUrls: ['/2.png'], satellites: [{ name: '201' }] },
+];
+test('merge: sistema novo do catálogo aparece pra quem tinha salvo', () => {
+  const saved = [{ id: 'watchSystem1', name: 'UM EDITADO', iconUrl: '/1.png', modalUrls: ['/1.png'], satellites: [{ name: '151' }] }];
+  const merged = mergeSystems(saved, initial);
+  assert.equal(merged.length, 2);
+  assert.equal(merged.find(s => s.id === 'watchSystem1').name, 'UM EDITADO');
+  assert.ok(merged.some(s => s.id === 'watchSystem2'));
+});
+test('merge: removido do catálogo some, criado pelo usuário fica', () => {
+  const saved = [
+    { id: 'watchSystem99', name: 'FANTASMA', iconUrl: '', modalUrls: [], satellites: [] },
+    { id: 'sys_123', name: 'MEU SISTEMA', iconUrl: '', modalUrls: [], satellites: [] },
+  ];
+  const merged = mergeSystems(saved, initial);
+  assert.ok(!merged.some(s => s.id === 'watchSystem99'));
+  assert.ok(merged.some(s => s.id === 'sys_123'));
+});
+test('merge: exclusão local (tombstone) não ressuscita', () => {
+  const merged = mergeSystems([], initial, ['watchSystem1']);
+  assert.ok(!merged.some(s => s.id === 'watchSystem1'));
+  assert.ok(merged.some(s => s.id === 'watchSystem2'));
+});
+test('merge: item quebrado é reparado/descartado sem derrubar', () => {
+  const saved = [null, 42, { id: 'watchSystem1' }, { name: 'sem id' }, { id: 'sys_x', name: 'OK', satellites: 'lixo', modalUrls: 'lixo' }];
+  const merged = mergeSystems(saved, initial);
+  const repaired = merged.find(s => s.id === 'watchSystem1');
+  assert.equal(repaired.name, 'UM');
+  assert.deepEqual(repaired.satellites, [{ name: '151' }]);
+  assert.ok(merged.some(s => s.id === 'sys_x'));
+});
+test('sanitize: sem id e sem fallback retorna null', () => {
+  assert.equal(sanitizeSystem({ name: 'x' }), null);
+  assert.equal(sanitizeSystem(null), null);
+});
+test('merge tours: etapa pra sistema inexistente sai, tour novo entra', () => {
+  const saved = [{ id: 'tour_1', name: 'Meu tour', steps: [{ systemId: 'watchSystem1' }, { systemId: 'sumiu' }, { lixo: true }] }];
+  const defaults = [{ id: 'tour-oficina', name: 'Vamos para a Oficina!', steps: [{ systemId: 'watchSystem2' }] }];
+  const merged = mergeTours(saved, defaults, new Set(['watchSystem1', 'watchSystem2']));
+  assert.deepEqual(merged.find(t => t.id === 'tour_1').steps, [{ systemId: 'watchSystem1' }]);
+  assert.ok(merged.some(t => t.id === 'tour-oficina'));
+});
+
+// ---------- GPS fresco ----------
+test('GPS: posição velha nunca vence fresca', () => {
+  const now = 1_000_000;
+  const best = pickBestPosition([
+    { accuracy: 3, timestamp: now - 10 * 60_000 },
+    { accuracy: 12, timestamp: now - 2_000 },
+  ], now);
+  assert.equal(best.accuracy, 12);
+  assert.equal(pickBestPosition([{ accuracy: 3, timestamp: now - 10 * 60_000 }], now), null);
+});
+
+// ---------- alertas de distância ----------
+test('distância: pulo de GPS anuncia limiar cruzado, não fica mudo', () => {
+  assert.equal(crossedDistanceThreshold(30, null), 50);
+  assert.equal(crossedDistanceThreshold(8, 50), 0);
+  assert.equal(crossedDistanceThreshold(90, null), 100);
+  assert.equal(crossedDistanceThreshold(90, 100), null);
+  assert.equal(crossedDistanceThreshold(150, null), null);
+});
+test('distância: afastar rearma o alerta', () => {
+  assert.equal(shouldRearmDistanceAlert(90, 50), true);
+  assert.equal(shouldRearmDistanceAlert(60, 50), false);
+  assert.equal(shouldRearmDistanceAlert(90, null), false);
+});

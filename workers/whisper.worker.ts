@@ -20,10 +20,39 @@ const RAILWAY_PROMPT = "Linha 65B, 01, 02, 128, 151, 152, 158, 159, 160, 161, 16
 class WhisperWorker {
     static instance: any = null;
     static isConfigured = false;
+    // Trava de carregamento: PRELOAD e transcrição simultâneos compartilham
+    // a MESMA promise — nunca constroem dois pipelines (download/RAM em dobro).
+    static loadingPromise: Promise<any> | null = null;
+    static progressCallbacks = new Set<any>();
 
     static async getInstance(progress_callback: any = null) {
-        if (this.instance === null) {
-            debugLog("⚡ [Whisper Worker] Construindo Pipeline ASR Offline...");
+        if (this.instance !== null) return this.instance;
+        if (progress_callback) this.progressCallbacks.add(progress_callback);
+        if (!this.loadingPromise) {
+            this.loadingPromise = this.loadInstance()
+                .then((instance) => {
+                    this.instance = instance;
+                    return instance;
+                })
+                .catch((err) => {
+                    // Falha não trava o futuro: próxima tentativa pode recarregar.
+                    this.loadingPromise = null;
+                    throw err;
+                })
+                .finally(() => {
+                    this.progressCallbacks.clear();
+                });
+        }
+        return this.loadingPromise;
+    }
+
+    private static async loadInstance() {
+        const progress_callback = (progress: any) => {
+            this.progressCallbacks.forEach((cb) => {
+                try { cb(progress); } catch (_) {}
+            });
+        };
+        debugLog("⚡ [Whisper Worker] Construindo Pipeline ASR Offline...");
             try {
                 if (!this.isConfigured) {
                     this.isConfigured = true;
@@ -49,7 +78,7 @@ class WhisperWorker {
                     progress_callback
                 });
 
-                this.instance = new AutomaticSpeechRecognitionPipeline({
+                const pipeline = new AutomaticSpeechRecognitionPipeline({
                     tokenizer,
                     processor,
                     model,
@@ -57,12 +86,11 @@ class WhisperWorker {
                 } as any);
 
                 debugLog("✅ [Whisper Worker] Pipeline pronto para uso offline!");
+                return pipeline;
             } catch (err) {
                 console.warn("⚠️ [Whisper Worker] Falha ao carregar pipeline ASR:", err);
                 throw err;
             }
-        }
-        return this.instance;
     }
 }
 
@@ -103,23 +131,27 @@ function isRepetitionLoop(text: string): boolean {
     return false;
 }
 
-// Comprimento máximo razoável para comandos de voz (suporta códigos e comandos "De X para Y")
-const MAX_TRANSCRIPT_LENGTH = 55;
+// Teto generoso: comando De-Para longo ("de reclassificação para oficina central")
+// passa fácil de 55 caracteres e NÃO pode sumir em silêncio. Só descarta texto
+// absurdamente longo, que é assinatura de alucinação, não de comando.
+const MAX_TRANSCRIPT_LENGTH = 200;
 
-// Palavras que indicam alucinação de frase coloquial de filmes/legendas do Whisper
-const PORTUGUESE_HALLUCINATION_WORDS = [
-    'você pode', 'voce pode', 'quando', 'porque',
-    'fazer', 'feito', 'temos', 'queria',
-    'não pode', 'é isso', 'sendo', 'portanto', 'porém',
-    'esses', 'essas', 'nosso', 'nossa',
-    'eles', 'elas', 'dele', 'dela', 'deles', 'delas',
-    'muito obrigado', 'sempre', 'nunca', 'ainda',
-    'anos', 'meses', 'dias', 'horas', 'inscreva-se', 'canal',
+// Frases-assinatura de alucinação de legenda/filme. Palavras comuns soltas
+// ("quando", "sempre", "ainda", "fazer"...) NÃO entram: frase legítima do
+// usuário pode contê-las e era descartada em silêncio.
+const HALLUCINATION_PHRASES = [
+    'você pode', 'voce pode', 'muito obrigado', 'inscreva-se',
+    'se inscreva', 'ative o sininho', 'legendas por', 'transcrição por',
 ];
+
+// Token com cara de código do pátio (151, 201b, tp01, p13, 65b, 2x5...)
+const CODE_TOKEN = /\b(?:\d+[a-z]?|[a-z]{1,3}\d+[a-z]?)\b/i;
 
 function isNaturalLanguageSentence(text: string): boolean {
     const lower = text.toLowerCase();
-    return PORTUGUESE_HALLUCINATION_WORDS.some(word => lower.includes(word));
+    // Se tem código do pátio, é comando — nunca descarta por frase feita.
+    if (CODE_TOKEN.test(lower)) return false;
+    return HALLUCINATION_PHRASES.some(phrase => lower.includes(phrase));
 }
 
 function normalizeAudioPeak(audio: Float32Array): Float32Array {
@@ -138,26 +170,12 @@ function normalizeAudioPeak(audio: Float32Array): Float32Array {
     return audio;
 }
 
-self.onmessage = async (event) => {
-    const { type, audio, language } = event.data || {};
+// Fila de transcrição: uma por vez. Sem isso, duas mensagens de áudio
+// rodavam o pipeline em paralelo (RAM/CPU em dobro, respostas fora de ordem).
+let transcriptionQueue: Promise<void> = Promise.resolve();
 
-    if (type === 'PRELOAD') {
-        try {
-            await WhisperWorker.getInstance((progress: any) => {
-                self.postMessage({
-                    type: 'PRELOAD_PROGRESS',
-                    file: progress?.file,
-                    progress: progress?.progress || 100,
-                    status: progress?.status
-                });
-            });
-            self.postMessage({ type: 'PRELOAD_DONE' });
-        } catch (error: any) {
-            self.postMessage({ type: 'PRELOAD_ERROR', error: error?.message || 'preload-failed' });
-        }
-        return;
-    }
-
+async function transcribe(event: any): Promise<void> {
+    const { audio, language, requestId } = event.data || {};
     if (!audio) return;
 
     // Cálculo de energia para filtrar silêncio
@@ -168,35 +186,37 @@ self.onmessage = async (event) => {
     const energy = Math.sqrt(sum / audio.length);
     debugLog(`⚡ [Whisper Worker] Recebidos ${audio.length} samples. Energia RMS: ${energy.toFixed(6)}`);
 
-    // Filtro de energia mínima: se o áudio é puro silêncio/ruído, não processar
+    // Filtro de energia mínima: se o áudio é puro silêncio/ruído, não processar.
+    // O motivo vai junto pra UI dar o feedback certo ("não ouvi nada").
     if (energy < 0.004) {
         debugLog(`⚡ [Whisper Worker] Energia muito baixa (${energy.toFixed(6)}), descartando.`);
-        self.postMessage({ type: 'RESULT', text: '' });
+        self.postMessage({ type: 'RESULT', text: '', reason: 'no-speech', requestId });
         return;
     }
 
     try {
         const transcriber = await WhisperWorker.getInstance((progress: any) => {
             if (progress?.status === 'progress') {
-                self.postMessage({ type: 'STATUS', status: 'loading', progress: progress.progress });
+                self.postMessage({ type: 'STATUS', status: 'loading', progress: progress.progress, requestId });
             }
         });
 
-        self.postMessage({ type: 'STATUS', status: 'processing' });
+        self.postMessage({ type: 'STATUS', status: 'processing', requestId });
 
         // Normalizar amplitude do sinal de voz
         const normalizedAudio = normalizeAudioPeak(audio);
 
         const startTime = performance.now();
 
-        // Geração via Pipeline (ASR) otimizada para comandos curtos ferroviários
+        // Geração via Pipeline (ASR). max_new_tokens generoso pra comando
+        // De-Para longo não ser truncado no meio.
         const output = await transcriber(normalizedAudio, {
             language: language || 'portuguese',
             task: 'transcribe',
             chunk_length_s: 15,
             stride_length_s: 2,
             return_timestamps: false,
-            max_new_tokens: 24,
+            max_new_tokens: 64,
             repetition_penalty: 1.5,
             no_repeat_ngram_size: 3,
             do_sample: false,
@@ -218,16 +238,44 @@ self.onmessage = async (event) => {
 
         if (isHallucination || isLoop || isTooLong || isNaturalLanguage || transcript.length < 1) {
             debugLog(`⚠️ [Whisper Worker] Alucinação filtrada: "${transcript.substring(0, 60)}"`);
-            self.postMessage({ type: 'RESULT', text: '' });
+            // reason 'not-understood': UI avisa em vez de ficar muda.
+            self.postMessage({ type: 'RESULT', text: '', reason: 'not-understood', requestId });
         } else {
             debugLog(`✅ [Whisper Worker] Transcrição Offline: "${transcript}" (${duration}s)`);
-            self.postMessage({ type: 'RESULT', text: transcript });
+            self.postMessage({ type: 'RESULT', text: transcript, requestId });
         }
 
         if (output) output.text = null;
 
     } catch (error: any) {
         console.warn("⚠️ [Whisper Worker] Erro na transcrição:", error);
-        self.postMessage({ type: 'ERROR', error: error?.message || 'transcription-error' });
+        // Código estável, não mensagem crua em inglês pra tela do usuário.
+        self.postMessage({ type: 'ERROR', error: 'model-error', requestId });
     }
+}
+
+self.onmessage = async (event) => {
+    const { type } = event.data || {};
+
+    if (type === 'PRELOAD') {
+        try {
+            await WhisperWorker.getInstance((progress: any) => {
+                self.postMessage({
+                    type: 'PRELOAD_PROGRESS',
+                    file: progress?.file,
+                    progress: progress?.progress || 100,
+                    status: progress?.status
+                });
+            });
+            self.postMessage({ type: 'PRELOAD_DONE' });
+        } catch (error: any) {
+            self.postMessage({ type: 'PRELOAD_ERROR', error: 'model-load-failed' });
+        }
+        return;
+    }
+
+    // Enfileira mantendo a ordem; erro de uma não trava a fila.
+    transcriptionQueue = transcriptionQueue
+        .then(() => transcribe(event))
+        .catch(() => {});
 };

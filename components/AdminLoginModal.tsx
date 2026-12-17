@@ -31,7 +31,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = React.memo(({ isO
                 onClick={e => e.stopPropagation()}
             >
                 <div className="relative p-4 border-b border-purple-500/20 flex justify-center items-center">
-                    <h3 className="text-lg font-bold tracking-widest text-center">ACESSO DE ADMINISTRADOR</h3>
+                    <h3 className="text-lg font-bold tracking-widest text-center">MODO DE EDIÇÃO LOCAL</h3>
                     <button
                         onClick={onClose}
                         className="absolute top-1/2 right-3 -translate-y-1/2 w-9 h-9 rounded-full bg-slate-800/60 hover:bg-slate-700/80 text-slate-300 hover:text-white transition-all flex items-center justify-center border border-slate-700 hover:border-slate-600 hover:rotate-90"
@@ -44,6 +44,7 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = React.memo(({ isO
                 </div>
                 <form onSubmit={handleSubmit}>
                     <div className="p-6">
+                        <p className="text-xs text-slate-400 mb-4">As edições ficam salvas só neste aparelho.</p>
                         <label htmlFor="admin-email" className={labelClasses}>Email</label>
                         <input
                             id="admin-email"

@@ -1,12 +1,10 @@
 import path from 'path';
-import { defineConfig, loadEnv } from 'vite';
+import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
 import tailwindcss from '@tailwindcss/vite';
 
-export default defineConfig(({ mode }) => {
-  const env = loadEnv(mode, '.', '');
-  return {
+export default defineConfig({
     esbuild: {
       supported: {
         'class-static-field': true,
@@ -56,7 +54,7 @@ export default defineConfig(({ mode }) => {
                 cacheName: 'whisper-model-cache',
                 expiration: {
                   maxEntries: 30,
-                  maxAgeSeconds: 30 * 24 * 60 * 60, // 30 dias
+                  maxAgeSeconds: 365 * 24 * 60 * 60, // 1 ano (flag revalida contra cache; expirar em 30d quebrava offline)
                 },
                 cacheableResponse: {
                   statuses: [0, 200],
@@ -71,7 +69,7 @@ export default defineConfig(({ mode }) => {
                 cacheName: 'whisper-model-onnx-cache',
                 expiration: {
                   maxEntries: 20,
-                  maxAgeSeconds: 30 * 24 * 60 * 60, // 30 dias
+                  maxAgeSeconds: 365 * 24 * 60 * 60, // 1 ano (flag revalida contra cache; expirar em 30d quebrava offline)
                 },
                 cacheableResponse: {
                   statuses: [0, 200],
@@ -82,13 +80,13 @@ export default defineConfig(({ mode }) => {
               // Cache de fallback do runtime ONNX (jsDelivr) — rede de segurança
               // caso algum arquivo do onnxruntime-web não seja resolvido pelos
               // arquivos locais em /public/ort (ver workers/whisper.worker.ts)
-              urlPattern: /^https:\/\/cdn\.jsdelivr\.net\/.*/i,
+              urlPattern: /^https:\/\/cdn\.jsdelivr\.net\/npm\/@huggingface\/transformers@[^/]+\/dist\/.*/i,
               handler: 'CacheFirst',
               options: {
                 cacheName: 'onnx-runtime-cdn-cache',
                 expiration: {
                   maxEntries: 20,
-                  maxAgeSeconds: 30 * 24 * 60 * 60, // 30 dias
+                  maxAgeSeconds: 365 * 24 * 60 * 60, // 1 ano (flag revalida contra cache; expirar em 30d quebrava offline)
                 },
                 cacheableResponse: {
                   statuses: [0, 200],
@@ -103,7 +101,7 @@ export default defineConfig(({ mode }) => {
                 cacheName: 'ibb-images-cache',
                 expiration: {
                   maxEntries: 200,
-                  maxAgeSeconds: 30 * 24 * 60 * 60, // 30 dias
+                  maxAgeSeconds: 365 * 24 * 60 * 60, // 1 ano (flag revalida contra cache; expirar em 30d quebrava offline)
                 },
                 cacheableResponse: {
                   statuses: [0, 200],
@@ -144,10 +142,8 @@ export default defineConfig(({ mode }) => {
         },
       }),
     ],
-    define: {
-      'process.env.API_KEY': JSON.stringify(env.GEMINI_API_KEY),
-      'process.env.GEMINI_API_KEY': JSON.stringify(env.GEMINI_API_KEY)
-    },
+    // Sem define de chave de API: nada no cliente usa, e chave embutida
+    // no bundle público seria vazamento. Não reintroduzir.
     build: {
       sourcemap: false,
       chunkSizeWarningLimit: 2000,
@@ -162,5 +158,4 @@ export default defineConfig(({ mode }) => {
         '@': path.resolve(__dirname, '.'),
       }
     }
-  };
 });

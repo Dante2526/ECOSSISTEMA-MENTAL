@@ -2,7 +2,9 @@ import React, { useState, useCallback, useEffect, useRef, useMemo } from 'react'
 import { OrbitalSystem as OrbitalSystemType, SearchItem, Tour, OrbitalSystemRef } from './types';
 import { orbitalSystemsData as initialSystems } from './data/initialData';
 import { useVoiceRecognition } from './hooks/useVoiceRecognition';
-import { buildSearchCache, findMatchingItems, applyPhoneticCorrections, normalizeText, parseFromToCommand } from './services/searchService';
+import { buildSearchCache, findMatchingItems, applyPhoneticCorrections, normalizeText, parseFromToCommand, matchTourByVoice } from './services/searchService';
+import { mergeSystems, mergeTours } from './services/dataMerge';
+import { crossedDistanceThreshold, shouldRearmDistanceAlert } from './services/voiceLogic';
 import { ParallaxBackground } from './components/ParallaxBackground';
 import { OrbitalSystem } from './components/OrbitalSystem';
 import { ImageModal } from './components/ImageModal';
@@ -62,50 +64,24 @@ const App: React.FC = () => {
         },
     });
 
-    const [systems, setSystems] = useState<OrbitalSystemType[]>(() => {
-        const normalizeImageUrl = (url: string) => {
-            if (url && url.includes('ibb.co')) {
-                const parts = url.split('/');
-                const filename = parts[parts.length - 1];
-                return `/images/${filename}`;
-            }
-            return url;
-        };
-
+    const readDeletedIds = (key: string): string[] => {
         try {
-            const DATA_VERSION = '2.4'; // Atualizado com nome LINHAS ABAIXO DO GALPÃO DA OFICINA
-            const storedVersion = localStorage.getItem('orbitalDataVersion');
+            const parsed = JSON.parse(localStorage.getItem(key) || '[]');
+            return Array.isArray(parsed) ? parsed.filter((v: unknown) => typeof v === 'string') : [];
+        } catch (_) { return []; }
+    };
 
-            if (storedVersion !== DATA_VERSION) {
-                console.log("Versão de dados antiga detectada. Atualizando para", DATA_VERSION);
-                localStorage.setItem('orbitalDataVersion', DATA_VERSION);
-            }
-
+    const [systems, setSystems] = useState<OrbitalSystemType[]>(() => {
+        try {
+            const DATA_VERSION = '2.4';
+            localStorage.setItem('orbitalDataVersion', DATA_VERSION);
             const storedSystems = localStorage.getItem('orbitalSystems');
-            const parsed = storedSystems ? JSON.parse(storedSystems) : initialSystems;
-            
-            // Validação extra: se não for array, reseta
-            if (!Array.isArray(parsed)) throw new Error("Dados de sistemas corrompidos");
-
-            // Migra qualquer URL antiga do ibb.co para o caminho local /images/ preservando coordenadas e nomes atualizados
-            parsed.forEach((s: OrbitalSystemType) => {
-                const defaultSys = initialSystems.find(init => init.id === s.id);
-                if (defaultSys) {
-                    s.name = defaultSys.name;
-                }
-                s.iconUrl = normalizeImageUrl(s.iconUrl) || defaultSys?.iconUrl || '';
-                const migratedModals = (s.modalUrls || []).map(normalizeImageUrl);
-                if (defaultSys && defaultSys.modalUrls.length > migratedModals.length) {
-                    s.modalUrls = defaultSys.modalUrls;
-                } else {
-                    s.modalUrls = migratedModals;
-                }
-            });
-
-            return parsed;
+            const parsed = storedSystems ? JSON.parse(storedSystems) : null;
+            // Mescla salvo + catálogo: sistema novo aparece, removido some,
+            // edição local vence, item quebrado é reparado/descartado.
+            return mergeSystems(parsed, initialSystems, readDeletedIds('orbitalDeletedSystemIds'));
         } catch (error) {
             console.error("Falha ao carregar sistemas do localStorage", error);
-            localStorage.removeItem('orbitalSystems');
             return initialSystems;
         }
     });
@@ -168,34 +144,59 @@ const App: React.FC = () => {
 
     const [tours, setTours] = useState<Tour[]>(() => {
         try {
-            const TOURS_VERSION = '1.1'; // Bumping tours version too
-            const storedToursVersion = localStorage.getItem('orbitalToursVersion');
-            if (storedToursVersion !== TOURS_VERSION) {
-                localStorage.setItem('orbitalToursVersion', TOURS_VERSION);
-                localStorage.removeItem('orbitalTours');
-                return DEFAULT_TOURS;
-            }
+            const TOURS_VERSION = '1.1';
+            localStorage.setItem('orbitalToursVersion', TOURS_VERSION);
             const storedTours = localStorage.getItem('orbitalTours');
-            const parsed = storedTours ? JSON.parse(storedTours) : DEFAULT_TOURS;
-
-            if (!Array.isArray(parsed)) throw new Error("Dados de tours corrompidos");
-            return parsed;
+            const parsed = storedTours ? JSON.parse(storedTours) : null;
+            const validIds = new Set(systems.map(sys => sys.id));
+            // Tour novo padrão entra, tour do usuário fica, etapa pra sistema
+            // inexistente sai — sem apagar tudo a cada bump de versão.
+            return mergeTours(parsed, DEFAULT_TOURS, validIds, readDeletedIds('orbitalDeletedTourIds'));
         } catch (error) {
             console.error("Falha ao carregar tours do localStorage", error);
-            localStorage.removeItem('orbitalTours');
             return DEFAULT_TOURS;
         }
     });
 
+    // setTours com tombstone: excluir tour padrão não ressuscita na mescla.
+    const setToursWithTombstones = useCallback<React.Dispatch<React.SetStateAction<Tour[]>>>((action) => {
+        setTours(prev => {
+            const next = typeof action === 'function'
+                ? (action as (p: Tour[]) => Tour[])(prev)
+                : action;
+            const removedDefaults = prev
+                .filter(t => DEFAULT_TOURS.some(d => d.id === t.id) && !next.some(n => n.id === t.id))
+                .map(t => t.id);
+            if (removedDefaults.length > 0) {
+                try {
+                    const existing = readDeletedIds('orbitalDeletedTourIds');
+                    localStorage.setItem('orbitalDeletedTourIds',
+                        JSON.stringify(Array.from(new Set([...existing, ...removedDefaults]))));
+                } catch (_) {}
+            }
+            return next;
+        });
+    }, []);
+
     useWakeLock();
 
+    const saveFailedRef = useRef(false);
     useEffect(() => {
         try {
             localStorage.setItem('orbitalSystems', JSON.stringify(systems));
             localStorage.setItem('orbitalTours', JSON.stringify(tours));
+            saveFailedRef.current = false;
         } catch (error) {
             console.error("Falha ao salvar no localStorage", error);
+            // Falha de salvar (quota cheia) avisa uma vez — usuário não pode
+            // achar que salvou quando não salvou.
+            if (!saveFailedRef.current) {
+                saveFailedRef.current = true;
+                showFeedback("NÃO CONSEGUI SALVAR NESTE APARELHO (ARMAZENAMENTO CHEIO). EXPORTE OS DADOS.", 6000);
+            }
         }
+        // showFeedback é estável; fora das deps pra não salvar em loop
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [systems, tours]);
 
     useEffect(() => {
@@ -221,43 +222,65 @@ const App: React.FC = () => {
         feedbackTimeoutRef.current = window.setTimeout(() => setFeedbackMessage(''), duration);
     }, []);
 
-    const { isListening, isProcessing, isLoadingModel, modelLoadProgress, start, stop, permissionGranted, setPermissionGranted, handleNetworkFallback } = useVoiceRecognition({
+    // Timers de resultado têm dono: novo comando/modal fechado cancela o anterior.
+    const resultTimersRef = useRef<number[]>([]);
+    const scheduleResult = useCallback((fn: () => void, ms: number) => {
+        const id = window.setTimeout(fn, ms);
+        resultTimersRef.current.push(id);
+    }, []);
+    const clearResultTimers = useCallback(() => {
+        resultTimersRef.current.forEach(id => clearTimeout(id));
+        resultTimersRef.current = [];
+    }, []);
+    useEffect(() => clearResultTimers, [clearResultTimers]);
+
+    const { isListening, isProcessing, isLoadingModel, modelLoadProgress, isStarting, voiceMode, start, stop } = useVoiceRecognition({
         onStart: () => {
             showFeedback("OUVINDO...");
-            if (!permissionGranted) setPermissionGranted(true);
         },
         onEnd: () => { },
         onError: (error) => {
-            if (error === 'not-allowed') {
-                setPermissionGranted(false);
-                showFeedback("PERMISSÃO DE MICROFONE NEGADA.");
-            } else if (error === 'no-speech') {
-                showFeedback("NÃO OUVI NADA. TENTE DE NOVO.");
-            } else if (error === 'not-supported') {
-                showFeedback("RECONHECIMENTO DE VOZ NÃO SUPORTADO.");
-            } else if (error === 'network-fallback') {
-                // Fallback automático: rede caiu, tentando Whisper
-                showFeedback("REDE INSTÁVEL — TENTANDO MODO OFFLINE...");
-                handleNetworkFallback();
-            } else if (error === 'network') {
-                showFeedback("ERRO DE REDE. VERIFIQUE A CONEXÃO.");
-            } else if (error === 'timeout') {
-                showFeedback("TEMPO ESGOTADO. TENTE DE NOVO.");
-            } else if (error === 'worker-crash') {
-                showFeedback("ERRO AO PROCESSAR VOZ. TENTE NOVAMENTE.");
-            } else {
-                showFeedback(`ERRO: ${error.toUpperCase()}`);
-            }
+            // Todo código vira mensagem pt-BR — nada de erro cru em inglês na tela.
+            const messages: Record<string, string> = {
+                'not-allowed': "PERMISSÃO DE MICROFONE NEGADA.",
+                'no-speech': "NÃO OUVI NADA. TENTE DE NOVO.",
+                'not-understood': "NÃO CONSEGUI ENTENDER. TENTE DE NOVO.",
+                'not-supported': "RECONHECIMENTO DE VOZ NÃO SUPORTADO.",
+                'network-fallback': "REDE INSTÁVEL — TENTANDO MODO OFFLINE...",
+                'network': "ERRO DE REDE. VERIFIQUE A CONEXÃO.",
+                'timeout': "TEMPO ESGOTADO. TENTE DE NOVO.",
+                'worker-crash': "ERRO AO PROCESSAR VOZ. TENTE NOVAMENTE.",
+                'model-error': "IA OFFLINE INDISPONÍVEL. CONECTE À INTERNET E TENTE DE NOVO.",
+                'model-load-failed': "IA OFFLINE AINDA NÃO BAIXADA. CONECTE À INTERNET E TENTE DE NOVO.",
+                'mic-error': "ERRO NO MICROFONE. TENTE DE NOVO.",
+                'mic-not-found': "MICROFONE NÃO ENCONTRADO.",
+                'insecure-context': "VOZ PRECISA DE CONEXÃO SEGURA (HTTPS).",
+                'busy': "JÁ ESTOU OUVINDO OU PROCESSANDO...",
+                'cancelled': "VOZ CANCELADA.",
+                'interrupted': "VOZ INTERROMPIDA.",
+                'audio-capture': "ERRO NO MICROFONE. TENTE DE NOVO.",
+                'service-not-allowed': "SERVIÇO DE VOZ INDISPONÍVEL. TENTE DE NOVO.",
+            };
+            showFeedback(messages[error] || "ERRO NA VOZ. TENTE DE NOVO.");
+        },
+        // Alternativas do online: ganha quem casa com comando conhecido.
+        scoreTranscript: (transcript) => {
+            const lower = transcript.toLowerCase();
+            if (["onde estou", "qual linha", "que linha", "minha localização"].some(t => lower.includes(t))) return 3;
+            if (parseFromToCommand(transcript)) return 3;
+            if (matchTourByVoice(transcript, tours)) return 3;
+            if (findMatchingItems(transcript, searchCache).length > 0) return 2;
+            return 0;
         },
         onResult: (transcript) => {
             console.log("🎤 App: Recebido transcript:", transcript);
-            
+            clearResultTimers();
+
             const lowerTranscript = transcript.toLowerCase();
-            
-            // Verifica perguntas de localização
+
             const locationTriggers = ["onde estou", "qual linha", "que linha", "minha localização", "qual o local"];
             const specificLocationTrigger = "estou na ";
-            
+
             let isLocationQuery = locationTriggers.some(t => lowerTranscript.includes(t));
             let suggestedLine = undefined;
 
@@ -271,7 +294,6 @@ const App: React.FC = () => {
                 return;
             }
 
-            // 0. Check if it's a "From-To" command
             const fromTo = parseFromToCommand(transcript);
             if (fromTo) {
                 showFeedback(`NAVEGANDO: ${fromTo.from.toUpperCase()} ➔ ${fromTo.to.toUpperCase()}`);
@@ -280,7 +302,7 @@ const App: React.FC = () => {
             }
 
             const correctedTranscript = applyPhoneticCorrections(transcript);
-            
+
             if (!correctedTranscript || correctedTranscript.trim().length === 0) {
                 showFeedback("NÃO CONSEGUI ENTENDER. TENTE NOVAMENTE.");
                 return;
@@ -288,22 +310,18 @@ const App: React.FC = () => {
 
             showFeedback(`VOCÊ DISSE: "${correctedTranscript.toUpperCase()}"`);
 
-            // 1. Check if it matches a Tour name first
-            const normalizedTranscriptForTour = normalizeText(correctedTranscript);
-            const matchingTour = tours.find(t =>
-                normalizeText(t.name).includes(normalizedTranscriptForTour) ||
-                normalizedTranscriptForTour.includes(normalizeText(t.name))
-            );
+            // Tour só com intenção clara ("vamos para...", "tour...").
+            // Palavra única ("oficina") vai pra busca.
+            const matchingTour = matchTourByVoice(transcript, tours);
 
             if (matchingTour) {
                 showFeedback(`INICIANDO TOUR: ${matchingTour.name.toUpperCase()}`);
-                setTimeout(() => {
+                scheduleResult(() => {
                     startTour(matchingTour);
                 }, 1000);
                 return;
             }
 
-            // 2. Fallback to normal System/Satellite search
             const found = findMatchingItems(transcript, searchCache);
 
             const systemIdsToHighlight = found.map(item => item.systemId);
@@ -314,12 +332,12 @@ const App: React.FC = () => {
                 if (system) setActiveSystem(system);
                 const imageUrls = Array.from(new Set(found.flatMap((item: SearchItem) => item.imageUrls)));
                 orbitalSystemRef.current?.focusSystem(found[0].systemId);
-                setTimeout(() => {
+                scheduleResult(() => {
                     setModalImages(imageUrls);
                     setIsModalOpen(true);
                 }, 1000);
             } else {
-                setTimeout(() => {
+                scheduleResult(() => {
                     showFeedback(`NENHUM RESULTADO PARA: "${correctedTranscript.toUpperCase()}"`);
                 }, 1500);
             }
@@ -329,11 +347,9 @@ const App: React.FC = () => {
     // Feedback visual para o processamento do Whisper
     useEffect(() => {
         if (isLoadingModel) {
-            const isAlreadyCached = localStorage.getItem('ecossistema_offline_ready_v2') === 'true';
-            const label = isAlreadyCached ? 'CARREGANDO IA NA MEMÓRIA' : 'BAIXANDO MODELO';
-            const progressText = modelLoadProgress > 0 && modelLoadProgress < 100 
-                ? `${label}: ${modelLoadProgress}%` 
-                : isAlreadyCached ? "ATIVANDO IA OFFLINE..." : "INICIANDO...";
+            const progressText = modelLoadProgress > 0 && modelLoadProgress < 100
+                ? `CARREGANDO IA OFFLINE: ${modelLoadProgress}%`
+                : "ATIVANDO IA OFFLINE...";
             showFeedback(progressText, 10000);
         } else if (isProcessing) {
             showFeedback("PROCESSANDO...", 30000);
@@ -367,7 +383,7 @@ const App: React.FC = () => {
     }, [systems]);
 
     const handleCloseModal = useCallback(() => {
-
+        clearResultTimers();
         setIsModalOpen(false);
         setActiveSystem(null);
 
@@ -379,15 +395,16 @@ const App: React.FC = () => {
                 orbitalSystemRef.current?.focusSystem(null);
             }, 350);
         }
-    }, [activeTour]);
+    }, [activeTour, clearResultTimers]);
 
     const handleVoiceToggle = useCallback(() => {
-        if (isListening) {
+        // Ouvindo/iniciando/processando: toque para/cancela (nunca segunda escuta).
+        if (isListening || isStarting || isProcessing) {
             stop();
         } else {
             start();
         }
-    }, [isListening, start, stop]);
+    }, [isListening, isStarting, isProcessing, start, stop]);
 
     const handleAdminToggle = useCallback(() => {
         if (isAdmin) {
@@ -399,12 +416,30 @@ const App: React.FC = () => {
         }
     }, [isAdmin, showFeedback]);
 
+    const loginAttemptsRef = useRef({ count: 0, lockedUntil: 0 });
     const handleAttemptLogin = useCallback((email: string) => {
-        if (email === "naylanmoreira350@gmail.com") {
+        // Modo de edição LOCAL (sem backend): não é autenticação de verdade,
+        // edições ficam só neste aparelho. Mitigação: trava após tentativas
+        // erradas repetidas. Auth real exige backend — decisão do Near.
+        const now = Date.now();
+        if (now < loginAttemptsRef.current.lockedUntil) {
+            showFeedback("MUITAS TENTATIVAS. AGUARDE UM POUCO.");
+            setIsLoginModalOpen(false);
+            return;
+        }
+        const normalized = email.trim().toLowerCase();
+        if (normalized === "naylanmoreira350@gmail.com") {
+            loginAttemptsRef.current = { count: 0, lockedUntil: 0 };
             setIsAdmin(true);
             showFeedback("BEM-VINDO, NEAR!");
-        } else if (email) {
-            showFeedback("E-MAIL INCORRETO.");
+        } else if (normalized) {
+            loginAttemptsRef.current.count++;
+            if (loginAttemptsRef.current.count >= 5) {
+                loginAttemptsRef.current = { count: 0, lockedUntil: now + 30_000 };
+                showFeedback("MUITAS TENTATIVAS. AGUARDE 30 SEGUNDOS.");
+            } else {
+                showFeedback("E-MAIL INCORRETO.");
+            }
         }
         setIsLoginModalOpen(false);
     }, [showFeedback]);
@@ -429,6 +464,11 @@ const App: React.FC = () => {
 
     const handleDeleteSystem = useCallback((systemId: string) => {
         if (window.confirm("Tem certeza de que deseja excluir este sistema? Isso também o removerá de todos os tours.")) {
+            try {
+                const existing = readDeletedIds('orbitalDeletedSystemIds');
+                localStorage.setItem('orbitalDeletedSystemIds',
+                    JSON.stringify(Array.from(new Set([...existing, systemId]))));
+            } catch (_) {}
             setSystems(prev => prev.filter(s => s.id !== systemId));
             setTours(prevTours => prevTours.map(tour => ({
                 ...tour,
@@ -499,29 +539,48 @@ const App: React.FC = () => {
 
 
 
-    const speak = useCallback((text: string) => {
-        if (!window.speechSynthesis) return;
+    const speak = useCallback(async (text: string) => {
+        if (!window.speechSynthesis) {
+            showFeedback(text.toUpperCase());
+            return;
+        }
 
-        // Cancela falas anteriores para não encavalar
         window.speechSynthesis.cancel();
+
+        // Vozes podem não ter carregado na primeira chamada: espera o evento.
+        let voices = window.speechSynthesis.getVoices();
+        if (voices.length === 0) {
+            voices = await new Promise<SpeechSynthesisVoice[]>((resolve) => {
+                const timer = setTimeout(() => resolve(window.speechSynthesis.getVoices()), 800);
+                window.speechSynthesis.addEventListener('voiceschanged', () => {
+                    clearTimeout(timer);
+                    resolve(window.speechSynthesis.getVoices());
+                }, { once: true });
+            });
+        }
 
         const utterance = new SpeechSynthesisUtterance(text);
         utterance.lang = 'pt-BR';
         utterance.rate = 1.0;
         utterance.pitch = 1.0;
 
-        // Tenta encontrar uma voz masculina natural
-        const voices = window.speechSynthesis.getVoices();
-        const preferredVoice = voices.find(v => 
-            (v.name.includes('Google') || v.name.includes('Natural')) && 
-            v.lang.includes('pt-BR') && 
-            (v.name.toLowerCase().includes('male') || v.name.toLowerCase().includes('homem') || v.name.includes('Daniel') || v.name.includes('Antonio'))
-        ) || voices.find(v => v.lang.includes('pt-BR'));
+        const ptVoices = voices.filter(v => v.lang.toLowerCase().startsWith('pt'));
+        // Offline, voz "Google" (rede) pode ficar muda: prefere voz local.
+        const preferredVoice = (!navigator.onLine
+            ? ptVoices.find(v => v.localService)
+            : ptVoices.find(v =>
+                (v.name.includes('Google') || v.name.includes('Natural')) &&
+                (v.name.toLowerCase().includes('male') || v.name.toLowerCase().includes('homem') || v.name.includes('Daniel') || v.name.includes('Antonio')))
+            ) || ptVoices.find(v => v.localService) || ptVoices[0];
 
         if (preferredVoice) utterance.voice = preferredVoice;
+        utterance.onerror = () => {
+            // TTS mudo não pode ser silencioso: mostra o texto.
+            showFeedback(text.toUpperCase(), 6000);
+        };
 
         window.speechSynthesis.speak(utterance);
-    }, []);
+    }, [showFeedback]);
 
     const { getStablePosition, findNearestSystem, isLocating: isLocatingGPS, startWatching, stopWatching, lastLocation } = useGeolocation();
 
@@ -546,6 +605,7 @@ const App: React.FC = () => {
     const [currentTargetId, setCurrentTargetId] = useState<string | null>(null);
     const [distanceToTarget, setDistanceToTarget] = useState<number | null>(null);
     const lastSpokenDistanceRef = useRef<number | null>(null);
+    const spokenForTargetRef = useRef<string | null>(null);
 
     // Navegação Reativa: Calcula distância ao alvo atual do Tour (Apenas ADMIN)
     useEffect(() => {
@@ -569,23 +629,27 @@ const App: React.FC = () => {
 
             setDistanceToTarget(dist);
 
-            // Interface de Voz para Navegação (Alertas de proximidade)
-            if (dist <= 100 && dist > 80 && lastSpokenDistanceRef.current !== 100) {
-                speak(`Faltam 100 metros para ${system.name}`);
-                lastSpokenDistanceRef.current = 100;
-            } else if (dist <= 55 && dist > 45 && lastSpokenDistanceRef.current !== 50) {
-                speak(`Faltam 50 metros para ${system.name}`);
-                lastSpokenDistanceRef.current = 50;
-            } else if (dist <= 25 && dist > 15 && lastSpokenDistanceRef.current !== 20) {
-                speak(`Você está chegando na ${system.name}. Faltam 20 metros.`);
-                lastSpokenDistanceRef.current = 20;
-            } else if (dist <= 10 && lastSpokenDistanceRef.current !== 0) {
-                speak(`Você chegou na ${system.name}!`);
-                lastSpokenDistanceRef.current = 0;
+            // Trocar de alvo reseta os alertas (chegada no alvo seguinte fala).
+            if (spokenForTargetRef.current !== currentTargetId) {
+                spokenForTargetRef.current = currentTargetId;
+                lastSpokenDistanceRef.current = null;
+            }
+            // Afastou de verdade: rearma pra anunciar na próxima aproximação.
+            if (shouldRearmDistanceAlert(dist, lastSpokenDistanceRef.current)) {
+                lastSpokenDistanceRef.current = null;
+            }
+            // Cruzamento de limiar, não faixa estreita: pulo de GPS não pula aviso.
+            const crossed = crossedDistanceThreshold(dist, lastSpokenDistanceRef.current);
+            if (crossed !== null) {
+                lastSpokenDistanceRef.current = crossed;
+                if (crossed === 0) speak(`Você chegou na ${system.name}!`);
+                else if (crossed === 20) speak(`Você está chegando na ${system.name}. Faltam 20 metros.`);
+                else speak(`Faltam ${crossed} metros para ${system.name}`);
             }
         } else {
             setDistanceToTarget(null);
             lastSpokenDistanceRef.current = null;
+            spokenForTargetRef.current = null;
         }
     }, [isAdmin, activeTour, currentTargetId, lastLocation, systems, findNearestSystem, speak]);
 
@@ -599,11 +663,7 @@ const App: React.FC = () => {
 
             const result = findNearestSystem(currentPos, systems);
 
-            // Se a acurácia for ruim (ex: > 15m), avisar o usuário
             const isLowAccuracy = currentPos.accuracy && currentPos.accuracy > 15;
-            if (isLowAccuracy) {
-                showFeedback(`SINAL GPS FRACO: ${Math.round(currentPos.accuracy)} METROS.`);
-            }
 
             if (result) {
                 const { nearest, others, lowConfidence } = result;
@@ -627,10 +687,13 @@ const App: React.FC = () => {
                     responseText = `Você está na linha ${systemName}`;
                 }
 
-                // Adiciona aviso se houver outra linha muito próxima (ambiguidade)
                 if (lowConfidence && others.length > 0) {
                     const otherName = others[0].system.name;
                     responseText += `. Atenção: a linha ${otherName} também está muito próxima.`;
+                }
+                // Aviso de GPS fraco vai JUNTO da resposta, não é sobrescrito por ela.
+                if (isLowAccuracy) {
+                    responseText += `. Sinal GPS fraco: precisão de ${Math.round(currentPos.accuracy!)} metros.`;
                 }
 
                 showFeedback(responseText.toUpperCase());
@@ -721,6 +784,7 @@ const App: React.FC = () => {
                     onOrbClick={handleOrbClick}
                     isListening={isListening}
                     isProcessing={isProcessing || isLoadingModel}
+                    voiceMode={voiceMode}
                     onVoiceToggle={handleVoiceToggle}
                     isAdmin={isAdmin}
                     onAddSystem={handleAddNewSystem}
@@ -756,7 +820,7 @@ const App: React.FC = () => {
                     systemToEdit={editingSystem}
                     systems={systems}
                     tours={tours}
-                    setTours={setTours}
+                    setTours={setToursWithTombstones}
                     onSave={handleSaveSystem}
                     onDelete={handleDeleteSystem}
                     onClose={handleCloseEditingSystem}
