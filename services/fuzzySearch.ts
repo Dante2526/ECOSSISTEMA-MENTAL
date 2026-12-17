@@ -114,6 +114,13 @@ export const FUZZY_CLEAR_MARGIN = 0.12;
 export function decideAmbiguity(ranked: RankedCandidate[]): AmbiguityDecision {
     const [top, second] = ranked;
     if (!top || top.score < FUZZY_MIN_SCORE) return { kind: 'none' };
+    // Casamento perfeito (código exato "201B" = satélite "201 - B") nunca
+    // empata com casamento imperfeito ("201" contido, 0.888): margem de
+    // 0.112 < 0.12 fazia o app perguntar em vez de executar o exato.
+    // Perfeito × perfeito (mesmo código em 2 sistemas) segue ambíguo.
+    if (top.score >= 0.999 && (!second || second.score < 0.999)) {
+        return { kind: 'clear', winner: top };
+    }
     if (!second || second.score < FUZZY_MIN_SCORE || top.score - second.score >= FUZZY_CLEAR_MARGIN) {
         return top.score >= FUZZY_CLEAR_SCORE || !second || second.score < FUZZY_MIN_SCORE
             ? { kind: 'clear', winner: top }

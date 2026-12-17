@@ -2,7 +2,7 @@ import React, { useState, useCallback, useEffect, useRef, useMemo, Suspense } fr
 import { OrbitalSystem as OrbitalSystemType, SearchItem, Tour, OrbitalSystemRef } from './types';
 import { orbitalSystemsData as initialSystems } from './data/initialData';
 import { useVoiceRecognition } from './hooks/useVoiceRecognition';
-import { buildSearchCache, findMatchingItems, applyPhoneticCorrections, normalizeText, parseFromToCommand, matchTourByVoice, rankSystemCandidates } from './services/searchService';
+import { buildSearchCache, findMatchingItems, applyPhoneticCorrections, normalizeText, parseFromToCommand, matchTourByVoice, rankSystemCandidates, exactSatelliteSystemIds } from './services/searchService';
 import { decideAmbiguity, parseConfirmation } from './services/fuzzySearch';
 import { mergeSystems, mergeTours } from './services/dataMerge';
 import { crossedDistanceThreshold, shouldRearmDistanceAlert } from './services/voiceLogic';
@@ -305,6 +305,11 @@ const App: React.FC = () => {
         },
         // Alternativas do online: ganha quem casa com comando conhecido.
         scoreTranscript: (transcript) => {
+            // Código exato único ("201B") ganha de alternativa parecida
+            // ("201") mesmo com confiança menor; exato duplicado vale 3.
+            const exactIds = exactSatelliteSystemIds(transcript, systems);
+            if (exactIds.length === 1) return 4;
+            if (exactIds.length > 1) return 3;
             const lower = transcript.toLowerCase();
             if (["onde estou", "qual linha", "que linha", "minha localização"].some(t => lower.includes(t))) return 3;
             if (parseFromToCommand(transcript)) return 3;

@@ -242,3 +242,78 @@ test('preload: lento sem cache adia, com cache carrega do disco', () => {
   assert.equal(isSlowConnection({ effectiveType: 'slow-2g' }), true);
   assert.equal(isSlowConnection({ effectiveType: '4g' }), false);
 });
+
+// ---------- código exato executa direto (bug 201B no aparelho) ----------
+import { orbitalSystemsData } from '../data/initialData.ts';
+import { exactSatelliteSystemIds, exactCodeFromTranscript, normalizeText, parseFromToCommand } from '../services/searchService.ts';
+
+test('201B: todas as variantes vão direto pro PIAL X OFICINA 01, sem pergunta', () => {
+  const variants = ['201B', '201 B', '201-B', 'linha 201B', 'dois zero um b',
+    'duzentos e um b', '201 bê', '201 be', 'dois zero um bê', 'orbe 201b'];
+  for (const v of variants) {
+    const d = decideAmbiguity(rankSystemCandidates(v, orbitalSystemsData));
+    assert.equal(d.kind, 'clear', `${v} -> ${d.kind}`);
+    assert.equal(d.winner.id, 'watchSystem19', v);
+    assert.deepEqual(exactSatelliteSystemIds(v, orbitalSystemsData), ['watchSystem19'], v);
+  }
+});
+
+test('código exato duplicado pergunta só entre quem tem o código exato', () => {
+  for (const code of ['201', '201A', '105B', '106B', 'P13B', '109A']) {
+    const exactIds = exactSatelliteSystemIds(code, orbitalSystemsData);
+    assert.ok(exactIds.length > 1, code);
+    const d = decideAmbiguity(rankSystemCandidates(code, orbitalSystemsData));
+    assert.equal(d.kind, 'ambiguous', code);
+    for (const option of d.options) {
+      assert.ok(exactIds.includes(option.id), `${code}: opção ${option.id} sem código exato`);
+      assert.equal(option.score, 1, code);
+    }
+  }
+});
+
+test('código exato único com letra/número em nome de sistema não pergunta', () => {
+  for (const [code, id] of [['65B', 'watchSystem3'], ['P15A', 'watchSystem19'],
+    ['TP3B', 'watchSystem13'], ['01', 'watchSystem5'], ['02', 'watchSystem5']]) {
+    const d = decideAmbiguity(rankSystemCandidates(code, orbitalSystemsData));
+    assert.equal(d.kind, 'clear', code);
+    assert.equal(d.winner.id, id, code);
+  }
+});
+
+test('varredura do catálogo: todo satélite exato resolve direto ou só entre exatos', () => {
+  const cache = buildSearchCache(orbitalSystemsData);
+  let checked = 0;
+  for (const system of orbitalSystemsData) {
+    for (const satellite of system.satellites ?? []) {
+      const code = normalizeText(satellite.name);
+      const exactIds = exactSatelliteSystemIds(satellite.name, orbitalSystemsData);
+      assert.ok(exactIds.includes(system.id), `${satellite.name} não reconhece o próprio sistema`);
+      const d = decideAmbiguity(rankSystemCandidates(satellite.name, orbitalSystemsData));
+      if (exactIds.length === 1) {
+        assert.equal(d.kind, 'clear', `${satellite.name} (${code}) deveria ir direto`);
+        assert.equal(d.winner.id, system.id, satellite.name);
+      } else {
+        assert.equal(d.kind, 'ambiguous', `${satellite.name} (${code}) duplicado deveria perguntar`);
+        for (const option of d.options) assert.ok(exactIds.includes(option.id), satellite.name);
+      }
+      // A busca (De-Para/quick) também só pode devolver sistema com o código.
+      for (const item of findMatchingItems(satellite.name, cache)) {
+        assert.ok(exactIds.includes(item.systemId), `${satellite.name} achou ${item.systemId} sem código exato`);
+      }
+      checked++;
+    }
+  }
+  assert.ok(checked >= 130, `catálogo varrido: ${checked} satélites`);
+});
+
+test('De-Para com código exato não cai no número puro', () => {
+  const cache = buildSearchCache(orbitalSystemsData);
+  const parsed = parseFromToCommand('de linha 201 bê para 151');
+  assert.ok(parsed);
+  assert.deepEqual(findMatchingItems(parsed.from, cache).map(i => i.systemId), ['watchSystem19']);
+  assert.ok(findMatchingItems(parsed.to, cache).length > 0);
+  // Código inexistente com letra não abre o sistema do número puro.
+  assert.deepEqual(findMatchingItems('999b', cache), []);
+  assert.equal(exactCodeFromTranscript('linha 201B'), '201b');
+  assert.equal(exactCodeFromTranscript('oficina 01'), 'oficina1'); // frase não vira código
+});

@@ -94,9 +94,11 @@ export function applyPhoneticCorrections(transcript: string): string {
         // --- REGRA PRIORITÁRIA 201-B ---
         // Captura agressiva de "201-B" ignorando vírgulas, pontos e separações.
         // Cobre: "dois, zero be", "2, 0 1 b", "dois zero beio", "dois zero 1 v", etc.
-        .replace(/\b(dois|2)\s*[,.]?\s*(zero|0)\s*[,.]?\s*(um|1)?\s*[,.]?\s*(b|v|be[ioa]?|b[eêiy][oa]?|v[eê])\b/g, '201b')
-        .replace(/\b(duzentos|200)\s*[,.]?\s*(e)?\s*[,.]?\s*(um|1)\s*[,.]?\s*(b|v|be[ioa]?|b[eêiy][oa]?|v[eê])\b/g, '201b')
-        .replace(/\b201\s*[,.]?\s*(b|v|be[ioa]?|b[eêiy][oa]?|v[eê])\b/g, '201b')
+        // Alternativas longas primeiro e lookahead: "201 bê" com \b casava
+        // só o "b" (ê é não-ASCII) e sobrava "201bê", que não é código nenhum.
+        .replace(/\b(dois|2)\s*[,.]?\s*(zero|0)\s*[,.]?\s*(um|1)?\s*[,.]?\s*(?:beio|beyo|bei|bê|be|vê|ve|b|v)(?![a-zà-ÿ])/g, '201b')
+        .replace(/\b(duzentos|200)\s*[,.]?\s*(e)?\s*[,.]?\s*(um|1)\s*[,.]?\s*(?:beio|beyo|bei|bê|be|vê|ve|b|v)(?![a-zà-ÿ])/g, '201b')
+        .replace(/\b201\s*[,.]?\s*(?:beio|beyo|bei|bê|be|vê|ve|b|v)(?![a-zà-ÿ])/g, '201b')
         // -------------------------------
         .replace(/-/g, ' ')
         .replace(/½/g, ' meia ')
@@ -105,9 +107,11 @@ export function applyPhoneticCorrections(transcript: string): string {
         .replace(/\b(\d+)\s*[,.]?\s*bei[oa]?\b/g, '$1b')
         .replace(/\b(\d+)\s*[,.]?\s*bey[oa]?\b/g, '$1b')
         .replace(/\b(\d+)\s*[,.]?\s*v[eê]\b/g, '$1b')
+        .replace(/(?<![0-9])(\d+)\s*[,.]?\s*(?:bê|be)(?![a-zà-ÿ])/g, '$1b')
+        .replace(/(?<![0-9])(\d+)\s*[,.]?\s*á(?![a-zà-ÿ])/g, '$1a')
         // Normalização de sufixos alfanuméricos (ex: "201 a" -> "201a", "P 13, B" -> "p13b")
         // Agora aceita vírgula ou ponto opcional entre número e letra
-        .replace(/\b(\d+)\s*[,.]?\s*([ab])\b/g, '$1$2')
+        .replace(/(?<![0-9])(\d+)\s*[,.]?\s*([ab])\b/g, '$1$2')
         .replace(/\b(\d+)\s*[,.]?\s*be\b/g, '$1b')
         // Limpar lixo fonético do início ("alim", "há", "é isso")
         .replace(/^(alim[,.]?\s*|há[,.]?\s*|é isso[^,]*,?\s*|ei[,.]?\s*)/i, '')
@@ -312,6 +316,48 @@ export function isLikelyHallucination(text: string): boolean {
     return false;
 }
 
+const CODE_PREFIX_WORDS = ['vamos para', 'ir para', 'linha', 'orbe', 'sistema', 'estacao', 'camera', 'para', 'pra', 'pro'];
+
+/**
+ * Código falado isolado, sem a moldura da frase: "linha 201B", "orbe 151",
+ * "201-B" e "201 bê" viram o código normalizado ("201b"). Frase com outras
+ * palavras ("oficina 01", "passagem em nivel 201") NÃO vira código — quem
+ * decide é o fuzzy, não esta camada.
+ */
+export function exactCodeFromTranscript(transcript: string): string {
+    let corrected = applyPhoneticCorrections(transcript).toLowerCase().trim();
+    let stripped = true;
+    while (stripped) {
+        stripped = false;
+        for (const prefix of CODE_PREFIX_WORDS) {
+            if (corrected === prefix || corrected.startsWith(prefix + ' ')) {
+                corrected = corrected.substring(prefix.length).trim();
+                stripped = true;
+            }
+        }
+    }
+    return normalizeText(corrected);
+}
+
+/**
+ * Sistemas que têm EXATAMENTE este código de satélite (normalizado sem
+ * espaço/hífen). Código exato executa direto; ambiguidade só existe se o
+ * mesmo código exato estiver em mais de um sistema — nunca contra sistema
+ * parecido ("201B" não pergunta contra "PASSAGEM EM NIVEL 201").
+ */
+export function exactSatelliteSystemIds(transcript: string, systems: OrbitalSystem[]): string[] {
+    const code = exactCodeFromTranscript(transcript);
+    if (!code) return [];
+    const ids: string[] = [];
+    for (const system of systems) {
+        const satellites = Array.isArray(system.satellites) ? system.satellites : [];
+        if (satellites.some(sat => normalizeText(sat?.name) === code) && !ids.includes(system.id)) {
+            ids.push(system.id);
+        }
+    }
+    return ids;
+}
+
 export function findMatchingItems(transcript: string, cache: SearchItem[]): SearchItem[] {
     // --- Camada de Segurança Anti-Alucinação ---
     if (isLikelyHallucination(transcript)) {
@@ -321,8 +367,8 @@ export function findMatchingItems(transcript: string, cache: SearchItem[]): Sear
     // --- Phonetic/Correction Layer ---
     const correctedTranscript = applyPhoneticCorrections(transcript);
 
-    // Tentativa 1: Busca Exata (Normalizada)
-    const searchTerm = normalizeText(correctedTranscript);
+    // Tentativa 1: Busca Exata (Normalizada, sem moldura: "linha 201B")
+    const searchTerm = exactCodeFromTranscript(transcript);
     if (!searchTerm) return [];
 
     const exactMatches = cache.filter(item =>
@@ -344,10 +390,12 @@ export function findMatchingItems(transcript: string, cache: SearchItem[]): Sear
         }
     }
 
-    const numericMatch = textForNumericSearch.match(/\d+/);
+    const numericMatch = textForNumericSearch.match(/\b(\d+[a-z]*)\b/);
     const hadNumeric = !!numericMatch;
-    if (numericMatch) {
-        const extractedNumber = numericMatch[0];
+    // Token com letra é código ("201b", "65b"): se o exato não achou, não
+    // pode cair no número puro ("201") — seria abrir o sistema errado.
+    if (numericMatch && !/[a-z]/.test(numericMatch[1])) {
+        const extractedNumber = numericMatch[1];
         const extractedInt = parseInt(extractedNumber, 10);
         
         const numberMatches = cache.filter(item => {
@@ -367,12 +415,17 @@ export function findMatchingItems(transcript: string, cache: SearchItem[]): Sear
     // vamos direto para o matching por código comprimido (Tentativa 5),
     // que é seguro para coisas como "TP 2B" ou "Orbe 151".
     if (hadNumeric) {
-        const compressedTerm = correctedTranscript.replace(/\s+/g, '').toLowerCase();
+        const compressedTerm = normalizeText(correctedTranscript.replace(/\s+/g, ''));
+        const isBareCode = /^[a-z]*\d+[a-z]*$/.test(compressedTerm);
         const compressedMatches = cache.filter(item => {
             if (item.type !== 'keyword') return false;
             const normalizedItem = normalizeText(item.text);
-            return normalizedItem === normalizeText(compressedTerm) ||
-                compressedTerm.includes(normalizedItem);
+            if (normalizedItem === compressedTerm) return true;
+            if (isBareCode) return false;
+            const at = compressedTerm.indexOf(normalizedItem);
+            if (at < 0) return false;
+            const next = compressedTerm[at + normalizedItem.length];
+            return next === undefined || !/[a-z0-9]/.test(next);
         });
         return getUniqueResults(compressedMatches);
     }
@@ -400,12 +453,15 @@ export function findMatchingItems(transcript: string, cache: SearchItem[]): Sear
     }
 
     // Tentativa 5 (fallback geral, sem números): termo comprimido
-    const compressedTerm = correctedTranscript.replace(/\s+/g, '').toLowerCase();
+    const compressedTerm = normalizeText(correctedTranscript.replace(/\s+/g, ''));
     const compressedMatches = cache.filter(item => {
         if (item.type !== 'keyword') return false;
         const normalizedItem = normalizeText(item.text);
-        return normalizedItem === normalizeText(compressedTerm) ||
-            compressedTerm.includes(normalizedItem);
+        if (normalizedItem === compressedTerm) return true;
+        const at = compressedTerm.indexOf(normalizedItem);
+        if (at < 0) return false;
+        const next = compressedTerm[at + normalizedItem.length];
+        return next === undefined || !/[a-z0-9]/.test(next);
     });
     if (compressedMatches.length > 0) return getUniqueResults(compressedMatches);
 
@@ -428,6 +484,19 @@ export function findMatchingItems(transcript: string, cache: SearchItem[]): Sear
  * ("oficina") empata entre vários e vira pergunta, não chute.
  */
 export function rankSystemCandidates(transcript: string, systems: OrbitalSystem[]): RankedCandidate[] {
+    // Código exato de satélite vence direto, sem disputar margem com nome
+    // parecido. Se o mesmo código existe em 2+ sistemas, só eles entram no
+    // ranking (todos com score 1) e aí sim o App pergunta entre eles.
+    const exactIds = exactSatelliteSystemIds(transcript, systems);
+    if (exactIds.length > 0) {
+        const code = exactCodeFromTranscript(transcript);
+        return exactIds.map(id => {
+            const system = systems.find(s => s.id === id)!;
+            const satellite = (Array.isArray(system.satellites) ? system.satellites : [])
+                .find(sat => normalizeText(sat?.name) === code);
+            return { id: system.id, label: system.name, score: 1, matchedText: satellite?.name ?? code };
+        });
+    }
     const corrected = applyPhoneticCorrections(transcript);
     const candidates = systems.map(system => ({
         id: system.id,
