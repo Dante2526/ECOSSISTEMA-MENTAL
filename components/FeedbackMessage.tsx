@@ -11,7 +11,7 @@ export const FeedbackMessage: React.FC<FeedbackMessageProps> = React.memo(({ mes
     }
 
     return (
-        <div className="fixed bottom-5 left-1/2 -translate-x-1/2 bg-black/80 text-white border border-white/30 px-6 py-3 rounded-full z-50 transition-all duration-300 shadow-[0_0_20px_rgba(255,255,255,0.2)] font-bold tracking-wider text-sm">
+        <div className="fixed bottom-5 left-1/2 w-fit max-w-[80vw] -translate-x-1/2 bg-black/60 text-white/90 border border-white/20 px-4 py-2 rounded-full z-50 text-center transition-all duration-300 font-semibold tracking-wide text-xs backdrop-blur">
             {message}
         </div>
     );

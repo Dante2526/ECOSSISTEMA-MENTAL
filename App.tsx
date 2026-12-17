@@ -961,7 +961,7 @@ const App: React.FC = () => {
 
             {/* Transcript ao vivo enquanto fala (online) */}
             {interimTranscript && (
-                <div aria-live="polite" className="fixed inset-x-3 z-[65] mx-auto max-w-md rounded-full border border-cyan-400/50 bg-black/80 px-4 py-2 text-center text-base font-semibold text-cyan-100 backdrop-blur"
+                <div aria-live="polite" className="fixed left-1/2 z-[65] w-fit max-w-[72vw] -translate-x-1/2 rounded-full border border-cyan-400/30 bg-black/55 px-3 py-1.5 text-center text-sm font-medium text-cyan-100/90 backdrop-blur"
                     style={{ bottom: 'calc(env(safe-area-inset-bottom, 0px) + 10.5rem)' }}>
                     🎤 {interimTranscript}
                 </div>
