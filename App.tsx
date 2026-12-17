@@ -1,27 +1,31 @@
-import React, { useState, useCallback, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useCallback, useEffect, useRef, useMemo, Suspense } from 'react';
 import { OrbitalSystem as OrbitalSystemType, SearchItem, Tour, OrbitalSystemRef } from './types';
 import { orbitalSystemsData as initialSystems } from './data/initialData';
 import { useVoiceRecognition } from './hooks/useVoiceRecognition';
-import { buildSearchCache, findMatchingItems, applyPhoneticCorrections, normalizeText, parseFromToCommand, matchTourByVoice } from './services/searchService';
+import { buildSearchCache, findMatchingItems, applyPhoneticCorrections, normalizeText, parseFromToCommand, matchTourByVoice, rankSystemCandidates } from './services/searchService';
+import { decideAmbiguity, parseConfirmation } from './services/fuzzySearch';
 import { mergeSystems, mergeTours } from './services/dataMerge';
 import { crossedDistanceThreshold, shouldRearmDistanceAlert } from './services/voiceLogic';
 import { ParallaxBackground } from './components/ParallaxBackground';
 import { OrbitalSystem } from './components/OrbitalSystem';
-import { ImageModal } from './components/ImageModal';
+const ImageModal = React.lazy(() => import('./components/ImageModal').then(m => ({ default: m.ImageModal })));
 import { useWakeLock } from './hooks/useWakeLock';
-import { AdminPanel } from './components/AdminPanel';
+const AdminPanel = React.lazy(() => import('./components/AdminPanel').then(m => ({ default: m.AdminPanel })));
 import { AdminLoginModal } from './components/AdminLoginModal';
 import { QuickSearchModal } from './components/QuickSearchModal';
 import { TourSelectionModal } from './components/TourSelectionModal';
-import { TourDeckModal } from './components/TourDeckModal';
+const TourDeckModal = React.lazy(() => import('./components/TourDeckModal').then(m => ({ default: m.TourDeckModal })));
 import { FeedbackMessage } from './components/FeedbackMessage';
-import { MapModal } from './components/MapModal';
+const MapModal = React.lazy(() => import('./components/MapModal').then(m => ({ default: m.MapModal })));
 import { UpdatePrompt } from './components/UpdatePrompt';
+import { InstallPrompt } from './components/InstallPrompt';
 import { useRegisterSW } from 'virtual:pwa-register/react';
 import { OfflineSetupProgress } from './components/OfflineSetupProgress';
 import { FromToModal } from './components/FromToModal';
+import { VoiceAmbiguityPrompt, type AmbiguityOption } from './components/VoiceAmbiguityPrompt';
+import { VoiceTestPanel, saveVoiceTestResult, type VoiceTestPhrase } from './components/VoiceTestPanel';
 import { useGeolocation } from './hooks/useGeolocation';
-import { RailwayMapModal } from './components/RailwayMapModal';
+const RailwayMapModal = React.lazy(() => import('./components/RailwayMapModal').then(m => ({ default: m.RailwayMapModal })));
 
 const App: React.FC = () => {
     const [modalImages, setModalImages] = useState<string[]>([]);
@@ -39,6 +43,13 @@ const App: React.FC = () => {
     const [activeTour, setActiveTour] = useState<Tour | null>(null);
     const [showIconLabels, setShowIconLabels] = useState(true);
     const [isRailwayMapOpen, setIsRailwayMapOpen] = useState(false);
+    const [interimTranscript, setInterimTranscript] = useState('');
+    const [pendingAmbiguity, setPendingAmbiguity] = useState<[AmbiguityOption, AmbiguityOption] | null>(null);
+    const [isVoiceTestOpen, setIsVoiceTestOpen] = useState(false);
+    const [voiceTestVersion, setVoiceTestVersion] = useState(0);
+    const voiceTestRef = useRef<{ phrase: VoiceTestPhrase; startedAt: number } | null>(null);
+    const pendingAmbiguityRef = useRef<[AmbiguityOption, AmbiguityOption] | null>(null);
+    pendingAmbiguityRef.current = pendingAmbiguity;
 
     const orbitalSystemRef = useRef<OrbitalSystemRef>(null);
 
@@ -234,12 +245,41 @@ const App: React.FC = () => {
     }, []);
     useEffect(() => clearResultTimers, [clearResultTimers]);
 
+    const vibrate = useCallback((pattern: number | number[]) => {
+        try {
+            if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+            navigator.vibrate?.(pattern);
+        } catch (_) {}
+    }, []);
+
+    const openSystemById = useCallback((systemId: string) => {
+        const system = systems.find(sys => sys.id === systemId);
+        if (!system) return;
+        setActiveSystem(system);
+        orbitalSystemRef.current?.highlightSystemsByIds([systemId]);
+        orbitalSystemRef.current?.focusSystem(systemId);
+        scheduleResult(() => {
+            setModalImages(system.modalUrls);
+            setIsModalOpen(true);
+        }, 600);
+    }, [systems, scheduleResult]);
+
     const { isListening, isProcessing, isLoadingModel, modelLoadProgress, isStarting, voiceMode, start, stop } = useVoiceRecognition({
+        onInterim: (text) => setInterimTranscript(text),
         onStart: () => {
+            setInterimTranscript('');
             showFeedback("OUVINDO...");
         },
-        onEnd: () => { },
+        onEnd: () => { setInterimTranscript(''); },
         onError: (error) => {
+            setInterimTranscript('');
+            if (voiceTestRef.current) {
+                const test = voiceTestRef.current;
+                voiceTestRef.current = null;
+                saveVoiceTestResult({ phraseId: test.phrase.id, mode: voiceMode, transcript: `(erro: ${error})`, ok: false, latencyMs: Date.now() - test.startedAt, at: Date.now() });
+                setVoiceTestVersion(v => v + 1);
+            }
+            vibrate(error === 'no-speech' || error === 'not-understood' ? 60 : [80, 40, 80]);
             // Todo código vira mensagem pt-BR — nada de erro cru em inglês na tela.
             const messages: Record<string, string> = {
                 'not-allowed': "PERMISSÃO DE MICROFONE NEGADA.",
@@ -274,7 +314,35 @@ const App: React.FC = () => {
         },
         onResult: (transcript) => {
             console.log("🎤 App: Recebido transcript:", transcript);
+            setInterimTranscript('');
             clearResultTimers();
+
+            // Bateria de teste: grava acerto/latência e não executa o comando.
+            if (voiceTestRef.current) {
+                const test = voiceTestRef.current;
+                voiceTestRef.current = null;
+                const corrected = applyPhoneticCorrections(transcript).toLowerCase();
+                const ok = test.phrase.expectAny.every(term => corrected.includes(term) || transcript.toLowerCase().includes(term));
+                saveVoiceTestResult({ phraseId: test.phrase.id, mode: voiceMode, transcript, ok, latencyMs: Date.now() - test.startedAt, at: Date.now() });
+                setVoiceTestVersion(v => v + 1);
+                vibrate(ok ? 30 : [80, 40, 80]);
+                showFeedback(ok ? "TESTE: ACERTO ✓" : "TESTE: NÃO BATEU ✗");
+                return;
+            }
+
+            // Resposta à pergunta de ambiguidade ("primeiro"/"segundo"/sim/não).
+            if (pendingAmbiguityRef.current) {
+                const choice = parseConfirmation(transcript);
+                if (choice) {
+                    const option = pendingAmbiguityRef.current[choice === 'first' ? 0 : 1];
+                    setPendingAmbiguity(null);
+                    vibrate(30);
+                    showFeedback(`ABRINDO: ${option.label.toUpperCase()}`);
+                    openSystemById(option.systemId);
+                    return;
+                }
+                setPendingAmbiguity(null); // falou outra coisa: segue como comando novo
+            }
 
             const lowerTranscript = transcript.toLowerCase();
 
@@ -315,10 +383,23 @@ const App: React.FC = () => {
             const matchingTour = matchTourByVoice(transcript, tours);
 
             if (matchingTour) {
+                vibrate(30);
                 showFeedback(`INICIANDO TOUR: ${matchingTour.name.toUpperCase()}`);
                 scheduleResult(() => {
                     startTour(matchingTour);
                 }, 1000);
+                return;
+            }
+
+            // Empate entre sistemas = pergunta, nunca chute. Código exato
+            // pontua 1 no ranking e vence claro sem perguntar.
+            const decision = decideAmbiguity(rankSystemCandidates(transcript, systems));
+            if (decision.kind === 'ambiguous') {
+                const options = decision.options.map(o => ({ systemId: o.id, label: o.label })) as [AmbiguityOption, AmbiguityOption];
+                setPendingAmbiguity(options);
+                vibrate(60);
+                showFeedback("VOCÊ QUIS DIZER…?");
+                scheduleResult(() => setPendingAmbiguity(null), 30000);
                 return;
             }
 
@@ -328,6 +409,7 @@ const App: React.FC = () => {
             orbitalSystemRef.current?.highlightSystemsByIds(systemIdsToHighlight);
 
             if (found.length > 0) {
+                vibrate(30);
                 const system = systems.find(s => s.id === found[0].systemId);
                 if (system) setActiveSystem(system);
                 const imageUrls = Array.from(new Set(found.flatMap((item: SearchItem) => item.imageUrls)));
@@ -337,6 +419,7 @@ const App: React.FC = () => {
                     setIsModalOpen(true);
                 }, 1000);
             } else {
+                vibrate(60);
                 scheduleResult(() => {
                     showFeedback(`NENHUM RESULTADO PARA: "${correctedTranscript.toUpperCase()}"`);
                 }, 1500);
@@ -754,11 +837,12 @@ const App: React.FC = () => {
     }, [systems]);
 
     return (
-        <div className="relative w-screen h-screen overflow-hidden font-sans cursor-grab touch-none transition-colors duration-500 bg-[radial-gradient(ellipse_at_center,_#1a0b2e_0%,_#000000_100%)]">
+        <div className="relative w-full overflow-hidden font-sans cursor-grab touch-none transition-colors duration-500 bg-[radial-gradient(ellipse_at_center,_#1a0b2e_0%,_#000000_100%)]" style={{ height: '100dvh' }}>
 
             <OfflineSetupProgress systems={systems} />
             <ParallaxBackground />
 
+            <Suspense fallback={null}>
             <TourDeckModal
                 isOpen={!!activeTour}
                 tour={activeTour}
@@ -768,7 +852,9 @@ const App: React.FC = () => {
                 onClose={endTour}
                 onSystemFocus={handleTourSystemFocus}
             />
+            </Suspense>
 
+            <Suspense fallback={null}>
             <RailwayMapModal
                 isOpen={isRailwayMapOpen}
                 systems={systems}
@@ -776,8 +862,9 @@ const App: React.FC = () => {
                 activeTourSystemId={currentTargetId}
                 onClose={handleCloseRailwayMap}
             />
+            </Suspense>
 
-            <div className="relative z-10 flex items-center justify-center w-full h-full min-h-screen">
+            <div className="relative z-10 flex items-center justify-center w-full h-full">
                     <OrbitalSystem
                     ref={orbitalSystemRef}
                     systems={systems}
@@ -816,6 +903,7 @@ const App: React.FC = () => {
             />
 
             {editingSystem && (
+                <Suspense fallback={null}>
                 <AdminPanel
                     systemToEdit={editingSystem}
                     systems={systems}
@@ -826,6 +914,7 @@ const App: React.FC = () => {
                     onClose={handleCloseEditingSystem}
                     onOpenMap={handleOpenRailwayMap}
                 />
+                </Suspense>
             )}
 
             <FromToModal 
@@ -836,6 +925,7 @@ const App: React.FC = () => {
 
             <FeedbackMessage message={feedbackMessage} />
 
+            <Suspense fallback={null}>
             <ImageModal
                 isOpen={isModalOpen}
                 imageUrls={modalImages}
@@ -843,6 +933,7 @@ const App: React.FC = () => {
                 systemName={activeSystem?.name || ''}
                 onClose={handleCloseModal}
             />
+            </Suspense>
 
             <UpdatePrompt
                 offlineReady={offlineReady}
@@ -851,6 +942,7 @@ const App: React.FC = () => {
                 onClose={handleDismissRefresh}
             />
 
+            <Suspense fallback={null}>
             <MapModal
                 isOpen={isMapModalOpen}
                 onClose={handleCloseMapModal}
@@ -860,8 +952,51 @@ const App: React.FC = () => {
                 onOpenSystemImages={handleOpenSystemImages}
                 onExport={handleExportSystems}
             />
+            </Suspense>
 
-            <div className="fixed bottom-6 left-6 z-50 flex flex-col gap-4">
+            {/* Transcript ao vivo enquanto fala (online) */}
+            {interimTranscript && (
+                <div aria-live="polite" className="fixed inset-x-3 z-[65] mx-auto max-w-md rounded-full border border-cyan-400/50 bg-black/80 px-4 py-2 text-center text-base font-semibold text-cyan-100 backdrop-blur"
+                    style={{ bottom: 'calc(env(safe-area-inset-bottom, 0px) + 10.5rem)' }}>
+                    🎤 {interimTranscript}
+                </div>
+            )}
+            {/* Estado de voz pra leitor de tela */}
+            <div aria-live="polite" className="sr-only">
+                {isListening ? `Ouvindo, voz ${voiceMode}` : isProcessing || isLoadingModel ? 'Processando voz' : feedbackMessage}
+            </div>
+            {pendingAmbiguity && (
+                <VoiceAmbiguityPrompt
+                    options={pendingAmbiguity}
+                    onChoose={(option) => { setPendingAmbiguity(null); vibrate(30); openSystemById(option.systemId); }}
+                    onDismiss={() => setPendingAmbiguity(null)}
+                    onAnswerByVoice={() => start()}
+                />
+            )}
+            <VoiceTestPanel
+                isOpen={isVoiceTestOpen}
+                onClose={() => setIsVoiceTestOpen(false)}
+                voiceMode={voiceMode}
+                isListening={isListening}
+                isProcessing={isProcessing || isLoadingModel}
+                resultsVersion={voiceTestVersion}
+                onSpeakPhrase={(phrase) => {
+                    voiceTestRef.current = { phrase, startedAt: Date.now() };
+                    start();
+                }}
+            />
+            <InstallPrompt />
+            {isAdmin && !editingSystem && (
+                <button
+                    onClick={() => setIsVoiceTestOpen(true)}
+                    className="fixed right-4 z-50 min-h-[52px] rounded-full border border-cyan-400/70 bg-black/70 px-4 text-sm font-bold text-white active:bg-cyan-500/30"
+                    style={{ bottom: 'calc(env(safe-area-inset-bottom, 0px) + 1.5rem)' }}
+                >
+                    🎤 TESTE DE VOZ
+                </button>
+            )}
+
+            <div className="fixed left-4 z-50 flex flex-col gap-4" style={{ bottom: 'calc(env(safe-area-inset-bottom, 0px) + 1.5rem)' }}>
                 {!editingSystem && !activeTour && (
                     <>
                         <button

@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, Suspense } from 'react';
 import { TransformWrapper, TransformComponent } from 'react-zoom-pan-pinch';
-import AmvSimulation from './AmvSimulation';
+// 3D (three + simulação) só baixa ao abrir a simulação, não ao abrir imagem.
+const AmvSimulation = React.lazy(() => import('./AmvSimulation'));
 
 interface ImageModalProps {
     isOpen: boolean;

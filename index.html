@@ -3,18 +3,36 @@
 
 <head>
   <meta charset="UTF-8" />
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-  <link rel="apple-touch-icon" href="/images/MINHA-LOGO.svg" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <!-- viewport-fit=cover: o app desenha atrás do notch/barra gestual e o
+       CSS compensa com env(safe-area-inset-*). interactive-widget faz o
+       Chrome Android encolher o layout (dvh) quando o teclado virtual abre,
+       em vez de cobrir a busca/modal. Sem user-scalable=no: zoom é
+       acessibilidade e o iOS ignora a trava mesmo. -->
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+  <title>Ecossistema Mental</title>
+  <meta name="description" content="Sistema de visualização orbital de linhas ferroviárias, com busca e comando de voz online e offline." />
   <meta name="theme-color" content="#1a0b2e" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="EcoMental" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <link rel="manifest" href="/manifest.json" />
-  <title>Ecossistema Mental</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/icons/icon-512.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
+  <!-- Logo do orbe central: é o elemento principal da primeira tela. -->
+  <link rel="preload" as="image" href="/images/MINHA-LOGO.svg" type="image/svg+xml" fetchpriority="high" />
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Exo+2:wght@400;700&family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
   <!-- Font Awesome removido: nenhuma classe fa-* era usada e o CDN sumia offline. -->
+  <style>
+    /* Fundo imediato: sem flash branco antes do CSS/JS carregarem no celular. */
+    html, body { background: #1a0b2e; margin: 0; }
+    #root { min-height: 100vh; min-height: 100dvh; }
+  </style>
 
   <script type="module" src="/index.tsx"></script>
 
@@ -22,6 +40,11 @@
 
 <body class="bg-slate-900">
   <div id="root"></div>
+  <noscript>
+    <p style="color:#fff;font-family:sans-serif;padding:2rem;text-align:center">
+      O Ecossistema Mental precisa de JavaScript ativado para funcionar.
+    </p>
+  </noscript>
 </body>
 
 </html>

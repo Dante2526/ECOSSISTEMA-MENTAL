@@ -160,3 +160,85 @@ test('distância: afastar rearma o alerta', () => {
   assert.equal(shouldRearmDistanceAlert(60, 50), false);
   assert.equal(shouldRearmDistanceAlert(90, null), false);
 });
+
+// ---------- fuzzy / ambiguidade / números por extenso ----------
+import { similarity, rankCandidates, decideAmbiguity, parseConfirmation, parseNumberWords } from '../services/fuzzySearch.ts';
+import { rankSystemCandidates } from '../services/searchService.ts';
+
+test('fuzzy: nome ouvido torto casa (reclassificassao/passajero)', () => {
+  assert.ok(similarity('reclassificassao', 'RECLASSIFICAÇÃO') > 0.85);
+  assert.ok(similarity('passajero', 'PASSAGEIRO') > 0.8);
+  assert.ok(similarity('oficina', 'FREIO') < 0.5);
+});
+test('ambiguidade: empate pergunta, claro executa, fraco é nada', () => {
+  const tie = rankCandidates('freio', [
+    { id: 'a', label: 'LINHA DO FREIO' },
+    { id: 'b', label: 'LINHAS DO FREIO 02' },
+  ]);
+  assert.equal(decideAmbiguity(tie).kind, 'ambiguous');
+  const clear = rankCandidates('reclassificassao', [
+    { id: 'a', label: 'RECLASSIFICAÇÃO' },
+    { id: 'b', label: 'PASSAGEIRO 01' },
+  ]);
+  const d = decideAmbiguity(clear);
+  assert.equal(d.kind, 'clear');
+  assert.equal(d.winner.id, 'a');
+  assert.equal(decideAmbiguity(rankCandidates('xyzabc', [{ id: 'a', label: 'FREIO' }])).kind, 'none');
+});
+test('ambiguidade: código exato vence claro sem perguntar', () => {
+  const systems = [
+    { id: 'a', name: 'POR CIMA DO GALPÃO', satellites: [{ name: '151' }] },
+    { id: 'b', name: 'OFICINA', satellites: [{ name: '152' }] },
+  ];
+  const d = decideAmbiguity(rankSystemCandidates('151', systems));
+  assert.equal(d.kind, 'clear');
+  assert.equal(d.winner.id, 'a');
+});
+test('confirmação falada: primeiro/segundo/sim/não', () => {
+  assert.equal(parseConfirmation('primeiro'), 'first');
+  assert.equal(parseConfirmation('o segundo'), 'second');
+  assert.equal(parseConfirmation('sim'), 'first');
+  assert.equal(parseConfirmation('não'), 'second');
+  assert.equal(parseConfirmation('oficina'), null);
+});
+test('números por extenso: gramática completa, código dígito a dígito intacto', () => {
+  assert.equal(parseNumberWords('vinte e um'), '21');
+  assert.equal(parseNumberWords('cento e sessenta e sete'), '167');
+  assert.equal(parseNumberWords('duzentos e um bê'), '201 bê');
+  assert.equal(parseNumberWords('noventa e nove'), '99');
+  assert.equal(parseNumberWords('um cinco um'), 'um cinco um');
+  assert.equal(applyPhoneticCorrections('vinte e um'), '21');
+  assert.ok(applyPhoneticCorrections('de vinte e um para noventa e nove').includes('21'));
+});
+test('fuzzy na busca: nome torto encontra sistema, empate não chuta', () => {
+  const cache = buildSearchCache([
+    { id: 'a', name: 'RECLASSIFICAÇÃO', iconUrl: '', modalUrls: ['/a.png'], satellites: [] },
+    { id: 'b', name: 'PASSAGEIRO 01', iconUrl: '', modalUrls: ['/b.png'], satellites: [] },
+  ]);
+  assert.equal(findMatchingItems('reclassificassao', cache)[0]?.systemId, 'a');
+});
+
+// ---------- decisão de modelo offline (tiny × base) ----------
+import { decideWhisperModel, planModelPreload, isSlowConnection } from '../services/voiceLogic.ts';
+
+test('modelo: aparelho capaz em rede boa usa base', () => {
+  assert.equal(decideWhisperModel({ deviceMemory: 8, hardwareConcurrency: 8, effectiveType: '4g' }).model, 'base');
+  assert.equal(decideWhisperModel({ hasWebGPU: true, hardwareConcurrency: 4, effectiveType: '4g' }).model, 'base');
+});
+test('modelo: aparelho fraco ou sem prova de capacidade fica no tiny', () => {
+  assert.equal(decideWhisperModel({ deviceMemory: 2, hardwareConcurrency: 8 }).model, 'tiny');
+  assert.equal(decideWhisperModel({}).model, 'tiny'); // Safari: sem deviceMemory/WebGPU
+  assert.equal(decideWhisperModel({ deviceMemory: 8, hardwareConcurrency: 2 }).model, 'tiny');
+});
+test('modelo: conexão lenta/medida não baixa base novo; em cache pode', () => {
+  assert.equal(decideWhisperModel({ deviceMemory: 8, hardwareConcurrency: 8, saveData: true }).model, 'tiny');
+  assert.equal(decideWhisperModel({ deviceMemory: 8, hardwareConcurrency: 8, effectiveType: '3g' }).model, 'tiny');
+  assert.equal(decideWhisperModel({ deviceMemory: 8, hardwareConcurrency: 8, effectiveType: '3g', baseAlreadyCached: true }).model, 'base');
+});
+test('preload: lento sem cache adia, com cache carrega do disco', () => {
+  assert.equal(planModelPreload({ saveData: true }), 'defer-slow-connection');
+  assert.equal(planModelPreload({ saveData: true, modelAlreadyCached: true }), 'from-cache');
+  assert.equal(planModelPreload({ effectiveType: '4g' }), 'download');
+  assert.equal(isSlowConnection({ effectiveType: 'slow-2g' }), true);
+  assert.equal(isSlowConnection({ effectiveType: '4g' }), false);
+});

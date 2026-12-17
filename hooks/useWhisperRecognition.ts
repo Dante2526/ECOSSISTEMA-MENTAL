@@ -1,5 +1,6 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
-import { whisperWorkerManager, WhisperWorkerMessage } from '../services/whisperWorkerManager';
+import { whisperWorkerManager, WhisperWorkerMessage, WhisperModelChoice } from '../services/whisperWorkerManager';
+import { updateNoiseFloor, speechThreshold, isSpeechFrame, isSilenceFrame } from '../services/voiceLogic';
 
 interface WhisperRecognitionOptions {
     onStart?: () => void;
@@ -12,7 +13,8 @@ interface WhisperRecognitionOptions {
 // --- Constantes de Performance ---
 const IS_MOBILE = typeof navigator !== 'undefined' && /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
 const MAX_RECORDING_MS = IS_MOBILE ? 12000 : 10000;
-const BASE_THRESHOLD = 0.028;     // Mais sensível para captar início de fala rápido
+// Limiar de fala é relativo ao piso de ruído medido (voiceLogic):
+// pátio barulhento sobe o piso, ambiente quieto mantém sensibilidade.
 const AUTO_STOP_MS = IS_MOBILE ? 1800 : 1400; // Resposta rápida pós-fala (1.4s a 1.8s de silêncio)
 const CALIBRATION_FRAMES = IS_MOBILE ? 6 : 4;
 // Sem fala nenhuma nesse tempo, encerra com feedback em vez de gravar até o teto.
@@ -76,6 +78,8 @@ export const useWhisperRecognition = ({ onStart, onEnd, onError, onResult }: Whi
     const [isProcessing, setIsProcessing] = useState(false);
     const [isLoadingModel, setIsLoadingModel] = useState(false);
     const [modelLoadProgress, setModelLoadProgress] = useState(0);
+    /** Modelo que o worker confirmou (tiny/base; pode ser fallback). */
+    const [loadedModel, setLoadedModel] = useState<WhisperModelChoice | null>(null);
     
     // AudioContext persistente — reutilizado entre gravações
     const audioContextRef = useRef<AudioContext | null>(null);
@@ -157,12 +161,14 @@ export const useWhisperRecognition = ({ onStart, onEnd, onError, onResult }: Whi
             } else if (type === 'PRELOAD_DONE') {
                 setIsLoadingModel(false);
                 setModelLoadProgress(100);
+                if (data.model) setLoadedModel(data.model);
                 modelPreloadedRef.current = true;
                 console.log("✅ [Whisper Hook] Modelo pré-carregado com sucesso!");
             } else if (type === 'PRELOAD_ERROR') {
                 if (!busyRef.current) setIsLoadingModel(false);
                 console.warn("⚠️ [Whisper Hook] Aviso ao pré-carregar modelo:", error);
             } else if (type === 'RESULT') {
+                if (data.model) setLoadedModel(data.model);
                 if (processingTimeoutRef.current) {
                     clearTimeout(processingTimeoutRef.current);
                     processingTimeoutRef.current = null;
@@ -416,11 +422,13 @@ export const useWhisperRecognition = ({ onStart, onEnd, onError, onResult }: Whi
         }
 
         if (framesAnalyzedRef.current < CALIBRATION_FRAMES + 2) {
-            const cappedRms = Math.min(smoothedRmsRef.current, 0.025);
-            noiseFloorRef.current = Math.max(noiseFloorRef.current, cappedRms);
+            // Calibração inicial rápida do piso (teto baixo pra comando
+            // falado logo ao tocar não virar "ruído de fundo").
+            noiseFloorRef.current = Math.min(
+                updateNoiseFloor(noiseFloorRef.current, smoothedRmsRef.current), 0.025);
             // Fala forte durante a calibração já dispara: não espera a
             // calibração acabar pra reconhecer que a pessoa falou.
-            const strongSpeech = smoothedRmsRef.current > Math.max(BASE_THRESHOLD * 1.8, noiseFloorRef.current * 3);
+            const strongSpeech = smoothedRmsRef.current > Math.max(speechThreshold(noiseFloorRef.current) * 1.8, noiseFloorRef.current * 3);
             if (!strongSpeech) return;
         }
 
@@ -432,12 +440,18 @@ export const useWhisperRecognition = ({ onStart, onEnd, onError, onResult }: Whi
         }
 
         energyVarianceRef.current = Math.abs(rms - smoothedRmsRef.current);
-        
-        // Threshold dinâmico
-        const dynamicThreshold = Math.max(BASE_THRESHOLD, noiseFloorRef.current * 1.7);
+
+        // Piso de ruído contínuo: antes da fala, todo frame alimenta a
+        // estimativa (ruído constante vira piso e não dispara); durante a
+        // fala, só frames abaixo do limiar (pausas) atualizam, pra voz não
+        // inflar o próprio piso e se cortar.
+        if (!hasSpeechStartedRef.current
+            || smoothedRmsRef.current < speechThreshold(noiseFloorRef.current)) {
+            noiseFloorRef.current = updateNoiseFloor(noiseFloorRef.current, smoothedRmsRef.current);
+        }
 
         if (!hasSpeechStartedRef.current) {
-            if (smoothedRmsRef.current > dynamicThreshold && energyVarianceRef.current > (dynamicThreshold * 0.25)) {
+            if (isSpeechFrame(smoothedRmsRef.current, energyVarianceRef.current, noiseFloorRef.current)) {
                 hasSpeechStartedRef.current = true;
                 debugLog(`🎤 [Whisper Hook] Voz detectada! Injetando ${preRollFramesRef.current.length} frames de pre-roll.`);
                 
@@ -456,7 +470,7 @@ export const useWhisperRecognition = ({ onStart, onEnd, onError, onResult }: Whi
         }
 
         if (hasSpeechStartedRef.current) {
-            const isSilent = smoothedRmsRef.current < (dynamicThreshold * 0.85) || energyVarianceRef.current < (dynamicThreshold * 0.1);
+            const isSilent = isSilenceFrame(smoothedRmsRef.current, energyVarianceRef.current, noiseFloorRef.current);
             
             // Copiar para buffer pré-alocado (sem criar novo Float32Array)
             const offset = audioBufferOffsetRef.current;
@@ -483,9 +497,6 @@ export const useWhisperRecognition = ({ onStart, onEnd, onError, onResult }: Whi
                 }
             } else {
                 silenceStartTimeRef.current = 0;
-                if (rms < dynamicThreshold && rms > noiseFloorRef.current) {
-                    noiseFloorRef.current = (noiseFloorRef.current * 0.95) + (rms * 0.05);
-                }
             }
         }
     }, [finishRecording]);
@@ -664,11 +675,15 @@ registerProcessor('audio-capture-processor', AudioCaptureProcessor);
             debugLog("⚡ [Whisper Hook] Iniciando captura de áudio...");
             debugLog(`📱 [Whisper Hook] Modo: ${IS_MOBILE ? 'MOBILE' : 'DESKTOP'}`);
 
+            // ideal (nunca exact): pátio barulhento pede supressão de ruído/
+            // eco/ganho do próprio aparelho, mas aparelho que não suporta
+            // algum deles não pode falhar a captura por isso.
             const audioConstraints: MediaTrackConstraints = {
-                echoCancellation: true,
-                noiseSuppression: true,
-                autoGainControl: true,
-                channelCount: 1,
+                echoCancellation: { ideal: true },
+                noiseSuppression: { ideal: true },
+                autoGainControl: { ideal: true },
+                channelCount: { ideal: 1 },
+                sampleRate: { ideal: 16000 },
             };
 
             localStream = await navigator.mediaDevices.getUserMedia({
@@ -839,6 +854,7 @@ registerProcessor('audio-capture-processor', AudioCaptureProcessor);
         start,
         stop,
         cancel,
+        loadedModel,
         isBusy: () => busyRef.current,
     };
 };

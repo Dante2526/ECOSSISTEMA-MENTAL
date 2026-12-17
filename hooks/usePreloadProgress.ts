@@ -1,6 +1,10 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { OrbitalSystem } from '../types';
-import { whisperWorkerManager, WhisperWorkerMessage } from '../services/whisperWorkerManager';
+import {
+    whisperWorkerManager, WhisperWorkerMessage, WhisperModelChoice,
+    getVoiceDeviceSnapshot, cachedWhisperModels,
+} from '../services/whisperWorkerManager';
+import { decideWhisperModel, planModelPreload, isSlowConnection } from '../services/voiceLogic';
 
 export interface PreloadProgress {
     totalItems: number;
@@ -9,6 +13,10 @@ export interface PreloadProgress {
     isFinished: boolean;
     /** true quando algo falhou e ainda NÃO está pronto offline. */
     failed: boolean;
+    /** Download do modelo adiado por saveData/conexão lenta (não é falha). */
+    deferred: boolean;
+    /** Modelo escolhido/confirmado pra este aparelho (tiny/base). */
+    model: WhisperModelChoice | null;
     statusText: string;
     retry: () => void;
 }
@@ -21,6 +29,8 @@ const FLAG_MAX_AGE_MS = 25 * 24 * 60 * 60 * 1000;
 interface OfflineReadyFlag {
     verifiedAt: number;
     model: boolean;
+    /** Qual modelo foi provado (flags antigas não têm — vale o boolean). */
+    modelId?: WhisperModelChoice;
     imagesOk: number;
     imagesTotal: number;
 }
@@ -46,22 +56,6 @@ function clearFlag() {
         localStorage.removeItem(CACHE_FLAG);
         localStorage.removeItem(LEGACY_CACHE_FLAG);
     } catch (_) {}
-}
-
-/** Prova real de modelo em cache (Cache API), não só flag gravada. */
-async function modelInCache(): Promise<boolean> {
-    try {
-        if (!('caches' in window)) return false;
-        const names = await caches.keys();
-        for (const name of names) {
-            const cache = await caches.open(name);
-            const keys = await cache.keys();
-            if (keys.some(req => /whisper-tiny|onnx-community/i.test(req.url))) return true;
-        }
-        return false;
-    } catch (_) {
-        return false;
-    }
 }
 
 async function preloadImageToCache(url: string): Promise<boolean> {
@@ -100,15 +94,18 @@ export const usePreloadProgress = (systems: OrbitalSystem[]): PreloadProgress =>
         percentage: 0,
         isFinished: false,
         failed: false,
+        deferred: false,
+        model: null,
         statusText: '',
     });
     const runGenRef = useRef(0);
     const urlsKeyRef = useRef('');
     const failedRef = useRef(false);
+    const deferredRef = useRef(false);
     const systemsRef = useRef(systems);
     systemsRef.current = systems;
 
-    const run = useCallback(async (gen: number) => {
+    const run = useCallback(async (gen: number, opts: { forceDownload?: boolean } = {}) => {
         const isCurrent = () => runGenRef.current === gen;
         const currentSystems = systemsRef.current;
 
@@ -126,14 +123,18 @@ export const usePreloadProgress = (systems: OrbitalSystem[]): PreloadProgress =>
         let whisperWeightDone = 0;
         let modelDone = false;
         let modelFailed = false;
+        let modelDeferred = false;
+        let chosenModel: WhisperModelChoice | null = null;
+        let actualModel: WhisperModelChoice | null = null;
 
         const publish = () => {
             if (!isCurrent()) return;
             const completed = imagesOk + whisperWeightDone;
-            const settled = imagesSettled >= urls.length && (modelDone || modelFailed);
+            const settled = imagesSettled >= urls.length && (modelDone || modelFailed || modelDeferred);
             const allOk = modelDone && imagesOk >= urls.length;
-            const failed = settled && !allOk;
+            const failed = settled && !allOk && !modelDeferred;
             failedRef.current = failed;
+            deferredRef.current = modelDeferred && !allOk;
             const percentage = allOk ? 100 : Math.min(99, Math.floor((completed / total) * 100));
             setProgress({
                 totalItems: total,
@@ -141,16 +142,24 @@ export const usePreloadProgress = (systems: OrbitalSystem[]): PreloadProgress =>
                 percentage,
                 isFinished: allOk,
                 failed,
+                deferred: modelDeferred && !allOk,
+                model: actualModel ?? chosenModel,
                 statusText: allOk
                     ? '✅ Sistema 100% para uso offline!'
-                    : failed
+                    : modelDeferred
+                        ? '⏸️ Download da IA offline adiado (conexão lenta/economia de dados). Baixa quando a conexão melhorar.'
+                        : failed
                         ? modelFailed
                             ? '⚠️ IA offline ainda não baixada. Tentaremos de novo com internet.'
                             : '⚠️ Algumas imagens ainda não baixaram para uso offline.'
                         : `Baixando para uso offline: ${percentage}%`,
             });
             if (allOk) {
-                writeFlag({ verifiedAt: Date.now(), model: true, imagesOk, imagesTotal: urls.length });
+                writeFlag({
+                    verifiedAt: Date.now(), model: true,
+                    modelId: actualModel ?? chosenModel ?? undefined,
+                    imagesOk, imagesTotal: urls.length,
+                });
             } else if (failed) {
                 clearFlag(); // nunca manter "pronto" sem prova
             }
@@ -161,12 +170,27 @@ export const usePreloadProgress = (systems: OrbitalSystem[]): PreloadProgress =>
         const flag = readFlag();
         const flagFresh = !!flag && (Date.now() - flag.verifiedAt) < FLAG_MAX_AGE_MS;
         if (flag && !flagFresh) clearFlag();
-        if (flagFresh && !(await modelInCache()) && !navigator.onLine) {
+        // Escolha adaptativa: base só em aparelho capaz e sem baixar em
+        // conexão lenta/medida (já em cache pode usar). Ver voiceLogic.
+        const cached = await cachedWhisperModels();
+        const snapshot = getVoiceDeviceSnapshot();
+        chosenModel = decideWhisperModel({ ...snapshot, baseAlreadyCached: cached.base }).model;
+        if (flagFresh && !cached.tiny && !cached.base && !navigator.onLine) {
             // Flag dizia pronto, cache não tem modelo e não há rede: rebaixa.
             clearFlag();
         }
         if (!isCurrent()) return;
         publish();
+        // saveData/2g/3g sem modelo em cache: adia o download (nem o tiny
+        // baixa sozinho). Retry manual força; conexão melhor retoma.
+        const plan = opts.forceDownload
+            ? 'download'
+            : planModelPreload({ ...snapshot, modelAlreadyCached: cached[chosenModel] });
+        modelDeferred = plan === 'defer-slow-connection';
+        if (modelDeferred) {
+            whisperWorkerManager.configureModel(chosenModel);
+            publish();
+        }
 
         // Imagens em lotes de 5, com cancelamento por geração.
         const loadImages = async () => {
@@ -185,7 +209,7 @@ export const usePreloadProgress = (systems: OrbitalSystem[]): PreloadProgress =>
         };
 
         // Modelo via worker compartilhado (carregamento serializado lá dentro).
-        const modelPromise = new Promise<void>((resolve) => {
+        const modelPromise = modelDeferred ? Promise.resolve() : new Promise<void>((resolve) => {
             let settled = false;
             const finish = () => {
                 if (settled) return;
@@ -201,6 +225,7 @@ export const usePreloadProgress = (systems: OrbitalSystem[]): PreloadProgress =>
                     publish();
                 } else if (data.type === 'PRELOAD_DONE') {
                     modelDone = true;
+                    actualModel = data.model ?? chosenModel;
                     whisperWeightDone = WHISPER_WEIGHT;
                     publish();
                     finish();
@@ -210,17 +235,34 @@ export const usePreloadProgress = (systems: OrbitalSystem[]): PreloadProgress =>
                     finish();
                 }
             });
-            whisperWorkerManager.preload();
+            whisperWorkerManager.preload(chosenModel ?? undefined);
         });
 
         await Promise.all([loadImages(), modelPromise]);
         if (isCurrent()) publish();
     }, []);
 
+    // Retry manual é intenção do usuário: baixa mesmo em conexão lenta.
     const retry = useCallback(() => {
         failedRef.current = false;
+        deferredRef.current = false;
         const gen = ++runGenRef.current;
-        void run(gen);
+        void run(gen, { forceDownload: true });
+    }, [run]);
+
+    // Preload pesado espera o navegador ficar ocioso: não disputa com a
+    // primeira pintura nem com o uso inicial da rede.
+    const scheduleIdleRun = useCallback((gen: number) => {
+        let cancelled = false;
+        const start = () => { if (!cancelled) void run(gen); };
+        const ric = (window as any).requestIdleCallback as
+            | ((cb: () => void, opts?: { timeout: number }) => number) | undefined;
+        if (ric) {
+            const id = ric(start, { timeout: 4000 });
+            return () => { cancelled = true; (window as any).cancelIdleCallback?.(id); };
+        }
+        const timer = setTimeout(start, 1500);
+        return () => { cancelled = true; clearTimeout(timer); };
     }, [run]);
 
     // Roda quando o conjunto de URLs muda de verdade — não a cada render/save.
@@ -234,18 +276,31 @@ export const usePreloadProgress = (systems: OrbitalSystem[]): PreloadProgress =>
         if (key === urlsKeyRef.current) return;
         urlsKeyRef.current = key;
         const gen = ++runGenRef.current;
-        const timer = setTimeout(() => { void run(gen); }, 500);
-        return () => clearTimeout(timer);
-    }, [systems, run]);
+        return scheduleIdleRun(gen);
+    }, [systems, scheduleIdleRun]);
 
-    // Rede voltou e algo tinha falhado: tenta de novo sozinho.
+    // Rede voltou / conexão melhorou e algo tinha falhado ou sido adiado:
+    // retoma sozinho (em idle, sem forçar download em conexão ainda lenta).
     useEffect(() => {
-        const onOnline = () => {
-            if (failedRef.current) retry();
+        let cancelIdle: (() => void) | null = null;
+        const maybeResume = () => {
+            if (!failedRef.current && !deferredRef.current) return;
+            if (deferredRef.current && isSlowConnection(getVoiceDeviceSnapshot())) return;
+            failedRef.current = false;
+            deferredRef.current = false;
+            const gen = ++runGenRef.current;
+            cancelIdle?.();
+            cancelIdle = scheduleIdleRun(gen);
         };
-        window.addEventListener('online', onOnline);
-        return () => window.removeEventListener('online', onOnline);
-    }, [retry]);
+        window.addEventListener('online', maybeResume);
+        const connection = (navigator as any).connection;
+        connection?.addEventListener?.('change', maybeResume);
+        return () => {
+            window.removeEventListener('online', maybeResume);
+            connection?.removeEventListener?.('change', maybeResume);
+            cancelIdle?.();
+        };
+    }, [scheduleIdleRun]);
 
     // Desmontar cancela a rodada (timers/lotes checam a geração).
     useEffect(() => () => { runGenRef.current++; }, []);

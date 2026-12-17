@@ -36,6 +36,9 @@ const MainOrb = memo(({ isListening, isProcessing, onVoiceClick, voiceMode }: { 
                     src="/images/MINHA-LOGO.svg"
                     onError={(e) => { e.currentTarget.src = '/images/MINHA-LOGO.png'; }}
                     alt="KAIZEN POR: NAYLAN"
+                    loading="eager"
+                    decoding="async"
+                    fetchPriority="high"
                     className="w-full h-full object-cover rounded-full pointer-events-none select-none transform-gpu"
                     draggable="false"
                 />
@@ -156,6 +159,9 @@ const SatelliteNode: React.FC<{
                 <img
                     src={system.iconUrl}
                     alt={system.name}
+                    loading="lazy"
+                    decoding="async"
+                    draggable="false"
                     onError={(e) => {
                         (e.target as HTMLImageElement).src = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><rect width="64" height="64" rx="32" fill="%231e1b4b"/><text x="32" y="40" font-size="24" font-family="sans-serif" font-weight="bold" fill="%23a855f7" text-anchor="middle">🛰️</text></svg>';
                     }}
@@ -236,6 +242,30 @@ interface OrbitalSystemProps {
 const getAngle = (cx: number, cy: number, ex: number, ey: number) => (Math.atan2(ey - cy, ex - cx) * 180) / Math.PI;
 const getResponsiveDefaultZoom = () => window.innerWidth < 768 ? 0.35 : 0.5;
 
+// Rotação automática em graus/segundo (antes era por frame: em tela de
+// 120Hz girava o dobro). 1.8°/s = os antigos 0.03°/frame a 60fps.
+const BASE_ROTATION_SPEED = 1.8;
+const MAX_FLING_SPEED = 360;
+// Constante de tempo do decaimento do giro lançado (≈ 0.98^frame a 60fps).
+const FLING_DECAY_TAU_S = 0.82;
+
+const prefersReducedMotion = () =>
+    typeof window !== 'undefined' &&
+    window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true;
+
+// Aparelho fraco/economia de dados já nasce em qualidade reduzida; o
+// monitor de FPS abaixo ajusta nos dois sentidos conforme o uso real.
+const startsLowPower = () => {
+    if (typeof navigator === 'undefined') return false;
+    const nav = navigator as Navigator & {
+        deviceMemory?: number;
+        connection?: { saveData?: boolean };
+    };
+    return nav.connection?.saveData === true ||
+        (typeof nav.deviceMemory === 'number' && nav.deviceMemory <= 2) ||
+        (typeof nav.hardwareConcurrency === 'number' && nav.hardwareConcurrency <= 2);
+};
+
 const OrbitalSystemComponent: React.ForwardRefRenderFunction<OrbitalSystemRef, OrbitalSystemProps> = ({
     systems,
     onOrbClick,
@@ -257,9 +287,11 @@ const OrbitalSystemComponent: React.ForwardRefRenderFunction<OrbitalSystemRef, O
 
     const containerRef = useRef<HTMLDivElement>(null);
     const rotationContainerRef = useRef<HTMLDivElement>(null);
+    const wrapperRef = useRef<HTMLDivElement>(null);
     const rafPendingRef = useRef(false);
 
-    const velocityRef = useRef(0.03);
+    // Velocidade angular em °/s; com movimento reduzido não há giro automático.
+    const velocityRef = useRef(prefersReducedMotion() ? 0 : BASE_ROTATION_SPEED);
     const animationFrameId = useRef<number | null>(null);
     const animationPausedRef = useRef(false);
 
@@ -321,8 +353,12 @@ const OrbitalSystemComponent: React.ForwardRefRenderFunction<OrbitalSystemRef, O
                 return newConfig;
             });
         };
-        window.addEventListener('resize', handleResize);
-        return () => window.removeEventListener('resize', handleResize);
+        window.addEventListener('resize', handleResize, { passive: true });
+        window.addEventListener('orientationchange', handleResize, { passive: true });
+        return () => {
+            window.removeEventListener('resize', handleResize);
+            window.removeEventListener('orientationchange', handleResize);
+        };
     }, [getLayoutConfig]);
 
     const nodesData = useMemo(() => {
@@ -418,7 +454,7 @@ const OrbitalSystemComponent: React.ForwardRefRenderFunction<OrbitalSystemRef, O
             } else {
                 viewStateRef.current.zoom = getResponsiveDefaultZoom();
                 viewStateRef.current.pan = { x: 0, y: 0 };
-                velocityRef.current = 0.03;
+                velocityRef.current = prefersReducedMotion() ? 0 : BASE_ROTATION_SPEED;
                 updateTransform(true);
 
                 // Resume rotation after zoom transition finishes to prevent stuttering
@@ -436,28 +472,138 @@ const OrbitalSystemComponent: React.ForwardRefRenderFunction<OrbitalSystemRef, O
         // Initialize default transform without animation
         updateTransform(false);
 
-        const animate = () => {
-            if (!animationPausedRef.current) {
-                velocityRef.current *= 0.98;
-                if (Math.abs(velocityRef.current) < 0.03) {
-                    velocityRef.current = 0.03;
-                }
+        // --- Qualidade adaptativa + pausa fora de cena -------------------
+        // Este sistema é DOM/CSS (sem WebGL): o "pixelRatio" equivalente é
+        // custo de pintura (blur/sombra) e taxa de atualização da rotação.
+        // Se o FPS sustentado cair, entra o modo econômico (classe
+        // .orbital-low-power no index.css + rotação a ~30fps); se recuperar,
+        // volta. Em background/fora da tela o rAF para de verdade.
+        let lowPower = startsLowPower();
+        let frameTimeEma = 16.7;
+        let framesSinceEval = 0;
+        let goodEvals = 0;
+        let lastFrameTime: number | null = null;
+        let accumulatedMs = 0;
+        let running = false;
+        let onScreen = true;
 
-                // Round to 2 decimal places to prevent floating-point noise accumulation
-                // which causes the satellite text counter-rotation to tremble each frame
-                const newRotation = Math.round((viewStateRef.current.rotation + velocityRef.current) % 360 * 100) / 100;
-                viewStateRef.current.rotation = newRotation;
+        const applyLowPowerClass = () => {
+            wrapperRef.current?.classList.toggle('orbital-low-power', lowPower);
+        };
+        applyLowPowerClass();
 
-                if (rotationContainerRef.current) {
-                    rotationContainerRef.current.style.transform = `rotate(${newRotation}deg)`;
-                }
-                el.style.setProperty('--system-rotation', `${newRotation}deg`);
+        const reducedMotionQuery = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+        const onReducedMotionChange = () => {
+            // Ligou movimento reduzido: para o giro automático na hora.
+            // Desligou: retoma a velocidade base se estiver parado.
+            if (reducedMotionQuery?.matches) {
+                velocityRef.current = 0;
+            } else if (velocityRef.current === 0) {
+                velocityRef.current = BASE_ROTATION_SPEED;
             }
+        };
+        reducedMotionQuery?.addEventListener?.('change', onReducedMotionChange);
+
+        const animate = (now: number) => {
+            if (!running) return;
+            animationFrameId.current = requestAnimationFrame(animate);
+
+            const frameMs = lastFrameTime === null ? 16.7 : now - lastFrameTime;
+            lastFrameTime = now;
+            // dt com teto: voltar de background não dá salto de rotação.
+            const dtMs = Math.min(frameMs, 100);
+
+            if (frameMs > 0 && frameMs < 250) {
+                frameTimeEma = frameTimeEma * 0.95 + frameMs * 0.05;
+                framesSinceEval += 1;
+                if (framesSinceEval >= 90) {
+                    framesSinceEval = 0;
+                    if (!lowPower && frameTimeEma > 26) {
+                        lowPower = true;
+                        goodEvals = 0;
+                        applyLowPowerClass();
+                    } else if (lowPower && frameTimeEma < 17.5) {
+                        // Só sai do modo econômico com recuperação sustentada
+                        // (2 avaliações), pra não ficar ligando/desligando.
+                        goodEvals += 1;
+                        if (goodEvals >= 2) {
+                            lowPower = false;
+                            goodEvals = 0;
+                            applyLowPowerClass();
+                        }
+                    } else {
+                        goodEvals = 0;
+                    }
+                }
+            }
+
+            if (animationPausedRef.current) {
+                accumulatedMs = 0;
+                return;
+            }
+
+            accumulatedMs += dtMs;
+            // Modo econômico: aplica rotação a ~30fps (a velocidade em °/s
+            // não muda, só a frequência de pintura).
+            if (lowPower && accumulatedMs < 33) return;
+            const stepSeconds = accumulatedMs / 1000;
+            accumulatedMs = 0;
+
+            const baseSpeed = reducedMotionQuery?.matches ? 0 : BASE_ROTATION_SPEED;
+            // Decaimento exponencial do giro lançado em direção à base
+            // (0 com movimento reduzido: o giro do dedo para e fica parado).
+            velocityRef.current = baseSpeed +
+                (velocityRef.current - baseSpeed) * Math.exp(-stepSeconds / FLING_DECAY_TAU_S);
+            if (baseSpeed === 0 && Math.abs(velocityRef.current) < 0.05) {
+                velocityRef.current = 0;
+            }
+
+            // Round to 2 decimal places to prevent floating-point noise accumulation
+            // which causes the satellite text counter-rotation to tremble each frame
+            const newRotation = Math.round(((viewStateRef.current.rotation + velocityRef.current * stepSeconds) % 360) * 100) / 100;
+            viewStateRef.current.rotation = newRotation;
+
+            if (rotationContainerRef.current) {
+                rotationContainerRef.current.style.transform = `rotate(${newRotation}deg)`;
+            }
+            el.style.setProperty('--system-rotation', `${newRotation}deg`);
+        };
+
+        const startLoop = () => {
+            if (running || document.hidden || !onScreen) return;
+            running = true;
+            lastFrameTime = null;
+            accumulatedMs = 0;
             animationFrameId.current = requestAnimationFrame(animate);
         };
-        animationFrameId.current = requestAnimationFrame(animate);
-        return () => {
+        const stopLoop = () => {
+            running = false;
             if (animationFrameId.current) cancelAnimationFrame(animationFrameId.current);
+            animationFrameId.current = null;
+        };
+
+        const onVisibilityChange = () => {
+            if (document.hidden) stopLoop();
+            else startLoop();
+        };
+        document.addEventListener('visibilitychange', onVisibilityChange);
+
+        let observer: IntersectionObserver | null = null;
+        if ('IntersectionObserver' in window && wrapperRef.current) {
+            observer = new IntersectionObserver((entries) => {
+                onScreen = entries.some((entry) => entry.isIntersecting);
+                if (onScreen) startLoop();
+                else stopLoop();
+            }, { threshold: 0 });
+            observer.observe(wrapperRef.current);
+        }
+
+        startLoop();
+        return () => {
+            stopLoop();
+            document.removeEventListener('visibilitychange', onVisibilityChange);
+            observer?.disconnect();
+            reducedMotionQuery?.removeEventListener?.('change', onReducedMotionChange);
         };
     }, [updateTransform]);
 
@@ -587,7 +733,10 @@ const OrbitalSystemComponent: React.ForwardRefRenderFunction<OrbitalSystemRef, O
                         const now = performance.now();
                         const dt = now - gestureState.current.orbitLastTime;
                         if (dt > 16) {
-                            velocityRef.current = (delta / dt) * 30;
+                            // °/s preservando a sensação antiga (0.03°/frame
+                            // a 60fps), com teto pra não disparar em flick.
+                            const fling = (delta / dt) * 1800;
+                            velocityRef.current = Math.max(-MAX_FLING_SPEED, Math.min(MAX_FLING_SPEED, fling));
                             gestureState.current.orbitLastTime = now;
                             gestureState.current.orbitStartAngle = currentAngle;
                             gestureState.current.orbitStartRotation = newRot;
@@ -743,7 +892,7 @@ const OrbitalSystemComponent: React.ForwardRefRenderFunction<OrbitalSystemRef, O
 
         viewStateRef.current.zoom = getResponsiveDefaultZoom();
         viewStateRef.current.pan = { x: 0, y: 0 };
-        velocityRef.current = 0.03;
+        velocityRef.current = prefersReducedMotion() ? 0 : BASE_ROTATION_SPEED;
 
         updateTransform(true); // Animate the reset explicitly
     }, [updateTransform]);
@@ -769,6 +918,7 @@ const OrbitalSystemComponent: React.ForwardRefRenderFunction<OrbitalSystemRef, O
     return (
         <>
             <div
+                ref={wrapperRef}
                 className="relative flex items-center justify-center"
                 style={{
                     width: `${size}px`,
@@ -814,6 +964,7 @@ const OrbitalSystemComponent: React.ForwardRefRenderFunction<OrbitalSystemRef, O
                 {isAdmin && !isEditing && (
                     <button
                         title="Adicionar Novo Sistema"
+                        aria-label="Adicionar Novo Sistema"
                         onClick={onAddSystem}
                         className="group relative w-12 h-12 rounded-full bg-black/60 border border-green-500 flex items-center justify-center text-white transition-all duration-300 hover:scale-110 hover:bg-green-500/20"
                     >
@@ -829,6 +980,7 @@ const OrbitalSystemComponent: React.ForwardRefRenderFunction<OrbitalSystemRef, O
                     <>
                         <button
                             title="Locomotiva"
+                            aria-label="Locomotiva"
                             type="button"
                             onClick={onOpenLocomotive}
                             className="hidden group relative w-12 h-12 rounded-full bg-black/60 border border-orange-500 items-center justify-center text-white transition-all duration-300 hover:scale-110 hover:bg-orange-500/20"
@@ -842,6 +994,7 @@ const OrbitalSystemComponent: React.ForwardRefRenderFunction<OrbitalSystemRef, O
                         </button>
                         <button
                             title="Iniciar Tour Guiado"
+                            aria-label="Iniciar Tour Guiado"
                             onClick={onOpenTours}
                             className="group relative w-12 h-12 rounded-full bg-black/60 border border-yellow-500 flex items-center justify-center text-white transition-all duration-300 hover:scale-110 hover:bg-yellow-500/20"
                         >
@@ -857,6 +1010,7 @@ const OrbitalSystemComponent: React.ForwardRefRenderFunction<OrbitalSystemRef, O
                 )}
                 <button
                     title="Busca Rápida (Ctrl+K)"
+                            aria-label="Busca Rápida (Ctrl+K)"
                     onClick={onOpenQuickSearch}
                     className="group relative w-12 h-12 rounded-full bg-black/60 border border-cyan-500 flex items-center justify-center text-white transition-all duration-300 hover:scale-110 hover:bg-cyan-500/20"
                 >
@@ -869,6 +1023,7 @@ const OrbitalSystemComponent: React.ForwardRefRenderFunction<OrbitalSystemRef, O
                 </button>
                 <button
                     title="Resetar Visão"
+                            aria-label="Resetar Visão"
                     onClick={handleResetView}
                     className="group relative w-12 h-12 rounded-full bg-black/60 border border-blue-500 flex items-center justify-center text-white transition-all duration-300 hover:scale-110 hover:bg-blue-500/20"
                 >

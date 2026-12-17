@@ -1,5 +1,6 @@
 
 import type { OrbitalSystem, SearchItem, Tour } from '../types';
+import { parseNumberWords, rankCandidates, decideAmbiguity, type RankedCandidate } from './fuzzySearch.ts';
 
 export function normalizeText(text: string | null | undefined): string {
     if (!text) return '';
@@ -89,7 +90,7 @@ export function applyPhoneticCorrections(transcript: string): string {
 
     const fillerWords = ['então', 'tipo', 'eh', 'ah', 'hmm', 'quero', 'procurar', 'ir', 'no', 'na', 'para', 'veja', 'mostre', 'me', 'por', 'favor', 'linhas', 'dos', 'das', 'a', 'o', 'e', 'vamos', 'vamu', 'vamus', 'bora'];
 
-    let corrected = transcript.toLowerCase()
+    let corrected = parseNumberWords(transcript).toLowerCase()
         // --- REGRA PRIORITÁRIA 201-B ---
         // Captura agressiva de "201-B" ignorando vírgulas, pontos e separações.
         // Cobre: "dois, zero be", "2, 0 1 b", "dois zero beio", "dois zero 1 v", etc.
@@ -406,8 +407,36 @@ export function findMatchingItems(transcript: string, cache: SearchItem[]): Sear
         return normalizedItem === normalizeText(compressedTerm) ||
             compressedTerm.includes(normalizedItem);
     });
+    if (compressedMatches.length > 0) return getUniqueResults(compressedMatches);
 
-    return getUniqueResults(compressedMatches);
+    // Tentativa 6: fuzzy (nome ouvido torto: "reclassificassao", "passajero").
+    // Só devolve vencedor CLARO; empate retorna vazio aqui e o App pergunta
+    // via rankSystemCandidates — nunca executar chute em empate.
+    const candidates = cache
+        .filter(item => item.type === 'fulltext')
+        .map(item => ({ id: item.systemId, label: item.text }));
+    const decision = decideAmbiguity(rankCandidates(correctedTranscript, candidates));
+    if (decision.kind === 'clear') {
+        return getUniqueResults(cache.filter(item => item.systemId === decision.winner.id));
+    }
+    return [];
+}
+
+/**
+ * Ranking de sistemas pra decisão de ambiguidade no App: nome + satélites.
+ * Código exato (número/TP/P) pontua 1 e vence claro; nome genérico
+ * ("oficina") empata entre vários e vira pergunta, não chute.
+ */
+export function rankSystemCandidates(transcript: string, systems: OrbitalSystem[]): RankedCandidate[] {
+    const corrected = applyPhoneticCorrections(transcript);
+    const candidates = systems.map(system => ({
+        id: system.id,
+        label: system.name,
+        aliases: (Array.isArray(system.satellites) ? system.satellites : [])
+            .map(sat => sat?.name)
+            .filter((name): name is string => typeof name === 'string' && name.length > 0),
+    }));
+    return rankCandidates(corrected, candidates);
 }
 
 export function parseFromToCommand(text: string): { from: string, to: string } | null {
