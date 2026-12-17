@@ -74,9 +74,9 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = React.memo(({ i
     if (!isOpen) return null;
 
     return (
-        <div className="fixed inset-0 bg-black/70 z-[9990] flex items-start justify-center pt-[15vh] p-4" onClick={onClose}>
+        <div className="fixed inset-0 bg-black/70 z-[9990] flex items-center justify-center p-4" onClick={onClose}>
             <div
-                className="w-full max-w-2xl bg-slate-900/80 border border-purple-500/30 rounded-lg shadow-2xl flex flex-col text-white overflow-hidden"
+                className="w-full max-w-2xl max-h-[calc(100dvh-2rem)] bg-slate-900/80 border border-purple-500/30 rounded-lg shadow-2xl flex flex-col text-white overflow-hidden"
                 onClick={e => e.stopPropagation()}
                 onKeyDown={handleKeyDown}
             >
@@ -94,7 +94,7 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = React.memo(({ i
                     />
                 </div>
 
-                <ul ref={resultsRef} className="max-h-[50vh] overflow-y-auto">
+                <ul ref={resultsRef} className="max-h-[60dvh] overflow-y-auto">
                     {filteredSystems.length > 0 ? (
                         filteredSystems.map((system, index) => (
                             <li
