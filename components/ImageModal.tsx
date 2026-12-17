@@ -214,23 +214,30 @@ export const ImageModal: React.FC<ImageModalProps> = React.memo(({ isOpen, image
                         </>
                     )}
                 </div>
+            </div>
 
-                {isSimulationOpen && (
+            {/* Overlay da simulação FORA do container da foto: dentro dele, a
+                regra global de modais mobile (index.css) tratava o overlay como
+                "painel" filho e impunha max-width/max-height/overflow-y:auto —
+                o overlay fixed deixava de cobrir a tela inteira (ancorado à
+                esquerda/topo) e a foto espiava numa faixa na borda direita.
+                Como irmão, cobre o viewport inteiro: atrás do card só o fundo
+                escuro uniforme, nenhuma foto em nenhuma borda. */}
+            {isSimulationOpen && (
+                <div
+                    className="fixed inset-0 z-[10010] flex items-center justify-center p-2 sm:p-4 bg-black/85 backdrop-blur-sm animate-fade-in"
+                    onClick={(e) => { e.stopPropagation(); setIsSimulationOpen(false); }}
+                >
                     <div
-                        className="fixed inset-0 z-[10010] flex items-center justify-center p-2 sm:p-4 bg-black/80 backdrop-blur-sm animate-fade-in"
-                        onClick={(e) => { e.stopPropagation(); setIsSimulationOpen(false); }}
+                        // w/h-full dentro do padding do overlay (margem simétrica
+                        // garantida) com teto 96/92dvw/dvh. Inline porque a regra
+                        // global de modais mobile (index.css, sem layer) força
+                        // max-width/overflow-y:auto neste card. Quem rola é o
+                        // painel de controles dentro da simulação, não o card.
+                        className="relative w-full h-full min-w-0 rounded-2xl overflow-hidden border border-white/15 shadow-2xl bg-[#0a0a0c] animate-modal-3d"
+                        style={{ maxWidth: '96dvw', maxHeight: '92dvh', overflow: 'hidden' }}
+                        onClick={(e) => e.stopPropagation()}
                     >
-                        <div
-                            // w/h-full dentro do padding do overlay (margem simétrica
-                            // garantida) com teto 96/92dvw/dvh. Inline porque a regra
-                            // global de modais mobile (index.css, sem layer) força
-                            // max-width/overflow-y:auto neste card: o w-[96vw] + padding
-                            // estourava a caixa e a scrollbar reservava uma faixa à
-                            // direita, deixando o card torto com a foto aparecendo.
-                            className="relative w-full h-full min-w-0 rounded-2xl overflow-hidden border border-white/15 shadow-2xl bg-[#0a0a0c] animate-modal-3d"
-                            style={{ maxWidth: '96dvw', maxHeight: '92dvh', overflow: 'hidden' }}
-                            onClick={(e) => e.stopPropagation()}
-                        >
                             <Suspense fallback={
                                 <div className="absolute inset-0 z-[110] flex flex-col items-center justify-center bg-[#0a0a0c] text-white gap-3">
                                     <div className="w-10 h-10 border-4 border-indigo-500/30 border-t-indigo-500 rounded-full animate-spin"></div>
@@ -243,11 +250,10 @@ export const ImageModal: React.FC<ImageModalProps> = React.memo(({ isOpen, image
                                     onClose={() => setIsSimulationOpen(false)}
                                     inlineMode={true}
                                 />
-                            </Suspense>
-                        </div>
+                        </Suspense>
                     </div>
-                )}
-            </div>
+                </div>
+            )}
         </>
     );
 });

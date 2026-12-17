@@ -9827,8 +9827,16 @@ export default function AmvSimulation({ systemId, systemName, onClose, inlineMod
          </div>
       </aside>
 
-      {/* MOBILE BOTTOM CONTROL AREA */}
-      <div className={`lg:hidden w-full max-w-full min-w-0 bg-[#0a0a0c] border-t border-white/5 flex flex-col relative z-20 shrink-0 transition-all duration-500 ease-[cubic-bezier(0.32,0.72,0,1)] ${isMobilePanelOpen ? 'p-3 pb-10 gap-0 overflow-y-auto overflow-x-hidden' : 'p-3 pb-10 gap-0 overflow-hidden'}`}>
+      {/* MOBILE BOTTOM CONTROL AREA — é ESTE painel que rola na vertical.
+          Sem shrink-0 e com min-h-0 ele encolhe até o espaço que sobra
+          abaixo da vista 3D (flex-1, mín. 30svh) em vez de crescer além do
+          card e ser cortado pelo overflow-hidden da raiz; o conteúdo que
+          não cabe rola aqui dentro (overscroll contido: o gesto não vaza
+          pra tela de trás nem pro canvas). */}
+      <div
+        className={`lg:hidden w-full max-w-full min-w-0 min-h-0 bg-[#0a0a0c] border-t border-white/5 flex flex-col relative z-20 transition-all duration-500 ease-[cubic-bezier(0.32,0.72,0,1)] ${isMobilePanelOpen ? 'p-3 pb-10 gap-0 overflow-y-auto overflow-x-hidden overscroll-contain touch-pan-y' : 'p-3 pb-10 gap-0 overflow-hidden'}`}
+        style={{ WebkitOverflowScrolling: 'touch', scrollbarWidth: 'none' }}
+      >
           
           {/* STATUS TOGGLE */}
           <button 
@@ -9847,7 +9855,7 @@ export default function AmvSimulation({ systemId, systemName, onClose, inlineMod
               </div>
           </button>
 
-          <div className={`grid transition-all duration-500 ease-[cubic-bezier(0.32,0.72,0,1)] ${isMobilePanelOpen ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0'}`}>
+          <div className={`grid shrink-0 transition-all duration-500 ease-[cubic-bezier(0.32,0.72,0,1)] ${isMobilePanelOpen ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0'}`}>
              <div className="overflow-hidden flex flex-col gap-2.5">
                  {/* AMV Selection Mobile */}
                  <div className="amv-shrink flex gap-1.5">
