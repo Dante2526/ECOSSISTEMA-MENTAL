@@ -8940,13 +8940,13 @@ export default function AmvSimulation({ systemId, systemName, onClose, inlineMod
       
 
       {/* MAIN SIMULATOR VIEW */}
-      <div className="flex-1 lg:flex-1 flex flex-col relative overflow-hidden bg-[#0a0a0c] shrink-0 min-h-[30svh]">
+      <div className="flex-1 lg:flex-1 flex flex-col relative overflow-hidden bg-[#0a0a0c] shrink-0 min-h-[30svh] w-full max-w-full min-w-0">
          
          {/* TOP CONTROL BAR */}
          <header className="absolute top-12 left-4 right-4 lg:top-6 lg:left-8 lg:right-8 z-10 flex justify-center items-start pointer-events-none">
 
             {/* Camera Controls, Sky Mode & Close Button */}
-            <div className="flex items-center gap-2.5">
+            <div className="amv-shrink flex flex-wrap items-center justify-center gap-2.5 max-w-full">
               <div className="pointer-events-auto bg-[#18181c]/80 backdrop-blur-xl border border-white/10 p-1 rounded-[16px] shadow-2xl flex gap-1">
                  {[
                    { val: 'ISOMETRIC', label: 'Orbital', icon: <MapIcon className="w-3.5 h-3.5 lg:w-4 lg:h-4" /> },
@@ -9828,7 +9828,7 @@ export default function AmvSimulation({ systemId, systemName, onClose, inlineMod
       </aside>
 
       {/* MOBILE BOTTOM CONTROL AREA */}
-      <div className={`lg:hidden w-full bg-[#0a0a0c] border-t border-white/5 flex flex-col relative z-20 shrink-0 transition-all duration-500 ease-[cubic-bezier(0.32,0.72,0,1)] ${isMobilePanelOpen ? 'p-3 pb-10 gap-0 overflow-y-auto' : 'p-3 pb-10 gap-0 overflow-hidden'}`}>
+      <div className={`lg:hidden w-full max-w-full min-w-0 bg-[#0a0a0c] border-t border-white/5 flex flex-col relative z-20 shrink-0 transition-all duration-500 ease-[cubic-bezier(0.32,0.72,0,1)] ${isMobilePanelOpen ? 'p-3 pb-10 gap-0 overflow-y-auto overflow-x-hidden' : 'p-3 pb-10 gap-0 overflow-hidden'}`}>
           
           {/* STATUS TOGGLE */}
           <button 
@@ -9838,7 +9838,7 @@ export default function AmvSimulation({ systemId, systemName, onClose, inlineMod
               <div className="shrink-0 w-8 h-8 flex items-center justify-center bg-black/20 rounded-full">
                   {safety?.icon && React.cloneElement(safety.icon as React.ReactElement<any>, { className: "w-5 h-5 " + safety.color })}
               </div>
-              <div className="flex-1 flex flex-col justify-center text-left">
+              <div className="flex-1 min-w-0 flex flex-col justify-center text-left">
                   <h3 className={`font-bold text-[12px] leading-tight uppercase ${safety?.color}`}>{safety?.status}</h3>
                   <div className="text-[10px] text-slate-400 font-medium line-clamp-1 leading-tight mt-0.5">{safety?.desc}</div>
               </div>
@@ -9850,7 +9850,7 @@ export default function AmvSimulation({ systemId, systemName, onClose, inlineMod
           <div className={`grid transition-all duration-500 ease-[cubic-bezier(0.32,0.72,0,1)] ${isMobilePanelOpen ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0'}`}>
              <div className="overflow-hidden flex flex-col gap-2.5">
                  {/* AMV Selection Mobile */}
-                 <div className="flex gap-1.5">
+                 <div className="amv-shrink flex gap-1.5">
                {(layoutType === 'abaixo_oficina' ? [0, 1, 2, 3, 4, 5] : (layoutType === 'oficina_central' || layoutType === 'passageiro_02') ? [0, 1, 2, 3] : (layoutType === 'freio_02' || layoutType === 'patio_oficina' || layoutType === 'oficina' || layoutType === 'reclassificacao_02') ? [0, 1, 2] : (layoutType === 'pn_oficina' || layoutType === 'triangulo_oficina') ? [0] : [0, 1]).map(index => {
                    let name = '';
                    if (layoutType === 'freio_02') {
@@ -9867,7 +9867,7 @@ export default function AmvSimulation({ systemId, systemName, onClose, inlineMod
                      <button
                        key={index}
                        onClick={() => setSelectedAmv(index)}
-                       className={`flex-1 flex items-center justify-between px-2 py-2 rounded-xl border transition-all ${
+                       className={`flex-1 min-w-0 flex items-center justify-between gap-1 px-1.5 py-2 rounded-xl border transition-all ${
                           isAmvHazard
                             ? 'bg-red-500/15 border-red-500/60 text-red-300 animate-pulse'
                             : selectedAmv === index 
@@ -9875,8 +9875,8 @@ export default function AmvSimulation({ systemId, systemName, onClose, inlineMod
                             : 'bg-[#18181c] border-white/5 text-slate-500'
                        }`}
                      >
-                       <span className="text-[7.5px] font-black uppercase tracking-wider leading-none">AMV {name}</span>
-                       <span className={`text-[8.5px] font-black uppercase leading-none ${(amvs[index] || 'NORMAL') === 'NORMAL' ? 'text-emerald-500' : (amvs[index] === 'REVERSO' ? 'text-yellow-500' : 'text-red-500')}`}>
+                       <span className="min-w-0 truncate text-[7.5px] font-black uppercase tracking-wider leading-none">AMV {name}</span>
+                       <span className={`min-w-0 truncate text-[8.5px] font-black uppercase leading-none ${(amvs[index] || 'NORMAL') === 'NORMAL' ? 'text-emerald-500' : (amvs[index] === 'REVERSO' ? 'text-yellow-500' : 'text-red-500')}`}>
                           {(amvs[index] || 'NORMAL') === 'NORMAL' ? 'RETA' : (amvs[index] === 'REVERSO' ? 'REVERSA' : 'CONTRA')}
                        </span>
                      </button>
@@ -9885,7 +9885,7 @@ export default function AmvSimulation({ systemId, systemName, onClose, inlineMod
           </div>
 
           {/* Primary Action Row: Play/Pause, Horn Toggle, Reset, & Switch Options */}
-          <div className="flex gap-1.5 shrink-0 h-12">
+          <div className="amv-shrink flex gap-1.5 shrink-0 h-12">
               <button 
                   onClick={() => {
                     if (!isMoving && hornOnStart) playLocomotiveHorn();

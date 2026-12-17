@@ -221,7 +221,14 @@ export const ImageModal: React.FC<ImageModalProps> = React.memo(({ isOpen, image
                         onClick={(e) => { e.stopPropagation(); setIsSimulationOpen(false); }}
                     >
                         <div
-                            className="relative w-[96vw] h-[92vh] rounded-2xl overflow-hidden border border-white/15 shadow-2xl bg-[#0a0a0c] animate-modal-3d"
+                            // w/h-full dentro do padding do overlay (margem simétrica
+                            // garantida) com teto 96/92dvw/dvh. Inline porque a regra
+                            // global de modais mobile (index.css, sem layer) força
+                            // max-width/overflow-y:auto neste card: o w-[96vw] + padding
+                            // estourava a caixa e a scrollbar reservava uma faixa à
+                            // direita, deixando o card torto com a foto aparecendo.
+                            className="relative w-full h-full min-w-0 rounded-2xl overflow-hidden border border-white/15 shadow-2xl bg-[#0a0a0c] animate-modal-3d"
+                            style={{ maxWidth: '96dvw', maxHeight: '92dvh', overflow: 'hidden' }}
                             onClick={(e) => e.stopPropagation()}
                         >
                             <Suspense fallback={
